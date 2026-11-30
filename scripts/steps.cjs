@@ -18,6 +18,9 @@ const SHELL_TOOLS = ['exec', 'write_to_process', 'kill_shell'];
 const CHANGES = new Set(['work', 'skill', 'agent']);   // 파일을 바꿀 수 있는 걸음 → 끝날 때 범위 밖 변경을 확인한다
 
 const label = (step) => (step.op === 'work' ? 'work' : step.op === 'done-check' ? `check:${step.args[0]} (required to finish)` : `${step.op}:${step.args[0]}`);
+// 그 세션이 직접 작업하는 걸음에서 쓸 수 있는 도구 (설정: work_shell · work_mcp · exec_allow)
+const workLimits = (cfg) => ({ allow: [...FILE_TOOLS, ...(cfg.work_shell === false ? [] : SHELL_TOOLS)], allow_mcp: cfg.work_mcp !== false,
+  ...(Array.isArray(cfg.exec_allow) ? { exec_allow: cfg.exec_allow } : {}) });
 // 한 걸음 → 엔진의 액션 (hook 이 그대로 강제할 수 있는 모양)
 function actionFor(root, step, id) {
   const cfg = L.config(root);
@@ -29,10 +32,7 @@ function actionFor(root, step, id) {
     if (!cmd) throw new Error(`게이트 "${a0}" 가 ${L.DIR}/config.json 에 없음 (실행 중에 설정이 바뀜)`);   // 빈 명령은 exit 0 이다 → 통과로 치면 안 된다
     return { ...base, check: cmd };
   }
-  if (step.op === 'work') {
-    return { ...base, work: a0, write_scope: a1, allow: [...FILE_TOOLS, ...(cfg.work_shell === false ? [] : SHELL_TOOLS)], allow_mcp: cfg.work_mcp !== false,
-      ...(Array.isArray(cfg.exec_allow) ? { exec_allow: cfg.exec_allow } : {}) };
-  }
+  if (step.op === 'work') return { ...base, work: a0, write_scope: a1, ...workLimits(cfg) };
   if (step.op === 'skill') return { ...base, tool: 'skill', params: a1 ? { skill: a0, args: a1 } : { skill: a0 }, write_scope: a2 };
   return { ...base, tool: 'run_subagent', params: { profile: a0, task: a1 }, write_scope: a2 };
 }
@@ -54,9 +54,26 @@ function enterStep(root, flow, state, step) {
   try { action = actionFor(root, step, id); } catch (e) { return planAgain(flow, state, e.message); }
   flow.actions[id] = action;
   L.writeJson(L.sp(root, 'flow.json'), flow);
-  const next = { ...F.enter(flow, { ...state, action: 'program' }, id), stepN };
-  if (next.status === 'running' && next.action === id && CHANGES.has(step.op)) scope.begin(root, next.seq);   // 이 걸음 전의 파일 상태를 남겨 둔다
+  const next = { ...F.enter(flow, { ...state, action: 'program' }, id), stepN, scopeBase: null };
+  // 이 걸음 전의 파일 상태를 남겨 둔다. 남겼다는 사실은 상태에 적어 둔다 → 걸음이 끝날 때 그 기록이 사라져 있으면 "검사 안 함"이 아니라 "확인할 수 없음"이다
+  if (next.status === 'running' && next.action === id && CHANGES.has(step.op) && scope.begin(root, next.seq)) next.scopeBase = next.seq;
   return next;
+}
+// 스킬이 서브에이전트에서 돌지 않고 본문만 대화에 실리는 경우(Claude Code 의 보통 스킬): 스킬 도구는 본문을 싣자마자 돌아온다.
+//   그때 걸음을 끝난 것으로 치면 스킬이 시킨 일은 시작도 하기 전이다 (바로 다음 게이트가 작업 전에 돈다).
+//   → 이 걸음을 "방금 실린 스킬의 지시를 범위 안에서 수행하는 작업"으로 바꾼다. 끝은 작업 걸음과 같이 check 로 알린다.
+//   스킬을 실은 것만으로는 "한 일"이 아니다: 다른 작업 걸음과 똑같이, 무언가를 바꿀 수 있는 호출이 한 번은 있어야 끝난다.
+//   원래의 호출 액션은 call 에 남겨 둔다: (1) 본문이 대화에서 사라졌을 때(압축 · 새 세션) 같은 스킬을 같은 인자로 다시 싣는 것은 허용한다 (hook.cjs)
+//                                        (2) 사람이 이 걸음을 retry 하면 스킬 호출부터 다시 한다 (answer)
+function skillLoaded(root, flow, state) {
+  const a = flow.actions[state.action];
+  const args = a.params && a.params.args ? ` (arguments: ${a.params.args})` : '';
+  flow.actions[a.id] = { id: a.id, step: a.step, on: a.on, write_scope: a.write_scope, ...workLimits(L.config(root)), call: a,
+    work: `The skill "${a.step.name}" has been loaded into this conversation${args}. Carry out its instructions yourself, now. ` +
+      '(If its text is no longer in your context, invoke the same skill again with the same arguments.)' };
+  L.writeJson(L.sp(root, 'flow.json'), flow);
+  return { ...state, inFlight: null, workDone: false, blocks: 0, idle: 0,
+    receipt: { seq: state.seq, ok: true, tool: 'work', mutations: 0, skill: a.step.name, at: new Date().toISOString() } };
 }
 // 기록(state.trace)까지 진행한 프로그램의 다음 걸음으로 들어간다
 function go(root, flow, state) {
@@ -98,7 +115,9 @@ function advance(root, flow, state, outcome, report, opts = {}) {
     result = { pass: !!outcome.pass, route: outcome.route || null, report: report || '', exit: typeof outcome.exit === 'number' ? outcome.exit : (outcome.pass ? 0 : 1) };
   } else {
     if (!opts.skipScope) {   // 범위 밖의 파일이 바뀌었으면(셸 명령 등 hook 이 경로를 볼 수 없는 방법으로) 여기서 멈추고 사람에게 넘긴다
-      const v = scope.end(root, state.seq, a.write_scope || []);
+      // 이 걸음 도중에 설정 파일을 읽을 수 없게 됐고(hook 이 그렇게 적어 둔다) 사람이 고쳤다면, 그 수정은 하네스가 시킨 일이다 → 범위 밖 변경으로 치지 않는다
+      const fixed = state.cfgBroken === state.seq ? [`${L.DIR}/config.json`] : [];
+      const v = scope.end(root, state.seq, a.write_scope || [], state.scopeBase === state.seq, fixed);
       const where = (a.write_scope || []).join(', ');
       if (v && v.unknown) {
         return { state: F.handoff(flow, state, `${st.label} 단계 뒤에 git 으로 변경을 확인할 수 없음 — 범위(${where}) 밖을 바꿨는지 알 수 없어 멈춤`), outcome: { pass: false, route: 'scope-unknown' } };
@@ -124,11 +143,15 @@ function answer(root, flow, state, kind) {
     return kind === 'proceed' ? F.enter(flow, base, 'done') : F.enter(flow, { ...base, trace: [], doneChecked: [] }, 'program');
   }
   if (kind === 'retry') {   // 그 걸음을 다시 (지금의 파일 상태를 새 기준으로 삼는다)
-    const next = F.enter(flow, base, from);
-    if (next.status === 'running' && CHANGES.has(a.step.op)) scope.begin(root, next.seq);
+    if (a.call) {   // 작업으로 바뀌어 있던 스킬 걸음: 다시 할 때는 스킬 호출부터 (그 본문이 지금의 대화에 남아 있다는 보장이 없다)
+      flow.actions[from] = a.call;
+      L.writeJson(L.sp(root, 'flow.json'), flow);
+    }
+    const next = { ...F.enter(flow, base, from), scopeBase: null };
+    if (next.status === 'running' && CHANGES.has(a.step.op) && scope.begin(root, next.seq)) next.scopeBase = next.seq;
     return next;
   }
   return advance(root, flow, base, { pass: true }, null, { skipScope: true }).state;   // proceed: 그 걸음을 통과한 것으로 치고 계속
 }
 
-module.exports = { isProgramFlow, begin, advance, answer };
+module.exports = { isProgramFlow, begin, advance, answer, skillLoaded };

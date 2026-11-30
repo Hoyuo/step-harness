@@ -39,10 +39,87 @@ function findRoot(hint) {
   const base = path.resolve(hint || process.cwd());
   for (let d = base; ; d = path.dirname(d)) {
     if (fs.existsSync(path.join(d, DIR))) return d;
-    if (fs.existsSync(path.join(d, '.git')) || path.dirname(d) === d) return base;   // 저장소 루트 위의 상태 폴더는 쓰지 않는다
+    if (fs.existsSync(path.join(d, '.git')) || path.dirname(d) === d) {   // 저장소 루트 위의 상태 폴더는 쓰지 않는다
+      // 작업 트리의 .step-harness 가 지워졌더라도, 저장소 맨 위에 실행 상태가 남아 있으면 그곳이 프로젝트다 (하위 폴더에서 CLI 를 불러도 같은 흐름을 본다)
+      return d !== base && fs.existsSync(path.join(stateDir(d), 'state.json')) ? d : base;
+    }
   }
 }
-const sp = (root, ...f) => path.join(root, DIR, ...f);
+// 실행 상태(state.json · flow.json · program.ts · 락 · 기록 …)는 작업 트리 밖에 둔다: git 저장소면 <git 폴더>/.step-harness/ 아래.
+//   작업 트리 안에 두면 `git clean -fdx` · `git stash -u` 같은 평범한 명령에 지워져, 진행 중인 흐름이 조용히 사라진다.
+//   사람이 고치는 파일(config.json · router.json)과 모델이 읽는 판정 출력(reports/ · last-report.txt)만 <project>/.step-harness/ 에 남는다.
+//   git 저장소가 아니면 전부 <project>/.step-harness/ 에 둔다.
+//   hook 과 CLI 는 호출마다 다른 프로세스다 → 같은 답을 내도록 git 을 실행하지 않고 파일만 보고 정한다.
+const SHARED = new Set(['config.json', 'router.json', '.gitignore', 'reports', 'last-report.txt']);
+function gitDir(from) {   // 위로 올라가며 .git 을 찾는다 → { dir: git 폴더, top: 작업 트리 맨 위 } | null
+  for (let d = from; ; d = path.dirname(d)) {
+    const g = path.join(d, '.git');
+    let st = null;
+    try { st = fs.statSync(g); } catch { /* 없음 */ }
+    if (st && st.isDirectory()) return { dir: g, top: d };
+    if (st && st.isFile()) {   // 워크트리 · 하위 모듈: 파일 안에 "gitdir: <경로>"
+      try { const m = /^gitdir:[ \t]*(.+?)[ \t]*$/m.exec(fs.readFileSync(g, 'utf8')); if (m) return { dir: path.resolve(d, m[1]), top: d }; } catch { /* 읽지 못함 */ }
+      return null;
+    }
+    if (path.dirname(d) === d) return null;
+  }
+}
+// 그 폴더에 진행 중인 흐름의 상태가 있는가 (읽을 수 없는 상태 파일은 있는 것으로 본다 — 그 뒤의 읽기가 fail-closed 로 막는다)
+function liveAt(dir) {
+  let text;
+  try { text = fs.readFileSync(path.join(dir, 'state.json'), 'utf8'); } catch { return false; }
+  try { const s = JSON.parse(text); return !!s && (s.status === 'running' || s.status === 'handoff'); } catch { return true; }
+}
+const stateDirs = new Map();
+function stateDir(root) {
+  const key = path.resolve(root);
+  if (stateDirs.has(key)) return stateDirs.get(key);
+  const tree = path.join(key, DIR);
+  const g = gitDir(key);
+  let dir = tree;
+  if (g) {   // 저장소의 하위 폴더가 프로젝트면 폴더마다 따로 둔다
+    const rel = path.relative(g.top, key);
+    const inGit = rel ? path.join(g.dir, DIR, 'sub', crypto.createHash('sha1').update(rel).digest('hex').slice(0, 12)) : path.join(g.dir, DIR);
+    // 위치는 ".git 이 있는가"만으로 정하지 않는다: 흐름이 도는 중에 저장소가 생기면(`git init`) 그 흐름의 상태는 작업 트리 쪽에 있다.
+    //   → 진행 중인 흐름이 작업 트리 쪽에만 있으면 그 흐름이 끝날 때까지 그쪽을 쓴다 (위치가 바뀌어 흐름이 사라지는 일이 없도록)
+    dir = liveAt(tree) && !liveAt(inGit) ? tree : inGit;
+  }
+  stateDirs.set(key, dir);
+  return dir;
+}
+// 흐름이 진행 중인 동안 작업 트리에 표식을 둔다. 표식은 있는데 실행 상태가 어디에도 없으면, 진행 중에 상태가 지워진 것이다 (예: 걸음 도중에 .git 을 지우고 다시 만듦).
+//   그때는 무엇이 진행 중이었는지 알 수 없다 → hook 은 조용히 풀어 주지 않고, 사람이 정리할 때까지 읽기 외의 호출을 막는다.
+//   (표식과 상태가 서로 다른 곳에 있으므로, 평범한 명령 하나로 둘이 함께 사라지지는 않는다: git clean 은 표식만, .git 삭제는 상태만 지운다)
+const MARK = 'flow-started';
+function markStarted(root, run) {
+  ensureShared(root);
+  try { fs.writeFileSync(path.join(root, DIR, MARK), `${run} ${new Date().toISOString()}\n`); } catch { /* 표식이 없어도 흐름은 진행한다 */ }
+}
+function clearMark(root) { try { fs.unlinkSync(path.join(root, DIR, MARK)); } catch { /* 없음 */ } }
+// 표식은 "진행 중인 흐름이 있다"는 뜻이다 → 상태를 쓸 때마다 맞춘다: 진행 중(running · handoff)이면 있고, 끝났으면 없다.
+//   (끝난 흐름의 표식이 남아 있으면, 나중에 .git 을 새로 만든 것만으로 "상태가 지워졌다"며 모든 변경을 막게 된다)
+//   작업 트리의 폴더가 없으면 만들지 않는다 (그 폴더가 지워진 프로젝트를, 흐름이 끝난 뒤에도 켜 두지 않는다)
+function syncMark(root, s) {
+  const f = path.join(root, DIR, MARK);
+  try {
+    if (!isLive(s)) { fs.unlinkSync(f); return; }
+    if (!fs.existsSync(f) && fs.existsSync(path.join(root, DIR))) fs.writeFileSync(f, `${s.run || ''} ${new Date().toISOString()}\n`);
+  } catch { /* 표식을 맞추지 못해도 흐름은 진행한다 */ }
+}
+function stateLost(root) {
+  if (!fs.existsSync(path.join(root, DIR, MARK))) return false;
+  // 파일이 있는지가 아니라 진행 중인 상태가 있는지를 본다: 끝난 흐름의 상태 파일(예: 예전 버전이 작업 트리에 남긴 것)이 남아 있어도, 진행 중이던 흐름의 상태가 사라진 것은 사라진 것이다
+  return !liveAt(stateDir(root)) && !liveAt(path.join(path.resolve(root), DIR));
+}
+const sp = (root, ...f) => path.join(f.length && !SHARED.has(f[0]) ? stateDir(root) : path.join(root, DIR), ...f);
+// <project>/.step-harness/ 를 만들고(이 폴더가 있어야 hook 이 이 프로젝트에 관여한다), 그 안에 생기는 판정 출력이 커밋되지 않게 한다
+function ensureShared(root) {
+  try {
+    fs.mkdirSync(path.join(root, DIR), { recursive: true });
+    const gi = path.join(root, DIR, '.gitignore');
+    if (!fs.existsSync(gi)) fs.writeFileSync(gi, '*\n!.gitignore\n!router.json\n!config.json\n');
+  } catch { /* 만들지 못해도 흐름은 진행한다 */ }
+}
 function readJson(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } }
 function readStrict(file) {   // 없으면 null, 깨졌으면 예외 (→ hook 은 fail-closed)
   let text;
@@ -57,16 +134,27 @@ function writeJson(file, data) {
 }
 function append(root, file, entry) {
   try {
-    fs.mkdirSync(path.join(root, DIR), { recursive: true });
-    fs.appendFileSync(sp(root, file), JSON.stringify({ t: new Date().toISOString(), ...entry }) + '\n');
+    const f = sp(root, file);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.appendFileSync(f, JSON.stringify({ t: new Date().toISOString(), ...entry }) + '\n');
   } catch { /* 기록 실패로 세션을 막지 않는다 */ }
 }
 const log = (root, e) => append(root, 'log.jsonl', e);
 const load = (root) => ({ flow: readStrict(sp(root, 'flow.json')), state: readStrict(sp(root, 'state.json')) });
-const saveState = (root, s) => writeJson(sp(root, 'state.json'), s);
+const isLive = (s) => !!s && (s.status === 'running' || s.status === 'handoff');
+// 표식(진행 중인 흐름이 있다)과 상태를 쓰는 순서: 끝날 때는 표식을 먼저 지우고, 시작할 때는 상태를 먼저 쓴다.
+//   → 다른 프로세스가 그 사이를 보더라도 "표식은 있는데 진행 중인 상태가 없다"(= 상태가 지워졌다)로 보이는 순간이 없다
+const saveState = (root, s) => { if (!isLive(s)) syncMark(root, s); writeJson(sp(root, 'state.json'), s); if (isLive(s)) syncMark(root, s); };
 
+// 설정 파일은 사람이 손으로 쓴다. 읽지 못하면(문법 오류 등) 빈 설정으로 치지 않고 예외를 던진다 (e.configError):
+//   빈 설정으로 치면 gates · done_when · writable · work_shell 이 조용히 사라져 강제가 풀린다. hook 은 이 예외를 받아 변경을 막고 사람에게 알린다.
 function config(root) {
-  const c = readJson(sp(root, 'config.json'), {}) || {};
+  let c;
+  try { c = readStrict(sp(root, 'config.json')); } catch (e) {
+    throw Object.assign(new Error(`${DIR}/config.json cannot be read (${String(e.message).replace(/^config\.json is corrupt: /, 'not valid JSON: ')})`), { configError: true });
+  }
+  if (c == null) c = {};
+  if (typeof c !== 'object' || Array.isArray(c)) throw Object.assign(new Error(`${DIR}/config.json must contain one JSON object`), { configError: true });
   return { ...DEFAULT_CFG, ...c, wait: { ...DEFAULT_CFG.wait, ...(c.wait || {}) } };
 }
 // 서브에이전트 안의 도구 호출이 hook 에 어떻게 보이는가: foreign(다른 session_id) | same(같은 id) | none(hook 이 안 돎)
@@ -233,9 +321,16 @@ function needsPlan(root, tool, input) {
   const c = config(root);
   return ![].concat(c.explore_tools || [], c.passive_tools || []).includes(tool);
 }
-// 하네스 자신의 파일(.step-harness/, 흐름 진행 중에는 플러그인 폴더도)을 고치려는 호출인가
+// 작업 걸음에서 "무언가를 했다"로 셀 호출인가. 끝났다고 알리는 하네스 명령 · 읽기만 하는 셸 · 읽기 전용 도구는 세지 않는다
+//   (이것들까지 세면, 아무것도 하지 않고 check 를 두 번 부르는 것만으로 걸음이 끝난다)
+function countsAsWork(root, flow, a, tool, input) {
+  if (isHarnessMcp(tool) || effectivePassive(flow, a).has(tool)) return false;
+  if (tool === 'exec') { const c = input && input.command; return !harnessCmd(root, c) && !readOnlyShell(c); }
+  return true;
+}
+// 하네스 자신의 파일(.step-harness/ 와 실행 상태 폴더, 흐름 진행 중에는 플러그인 폴더도)을 고치려는 호출인가
 function touchesHarness(root, tool, input, active) {
-  const dirs = [path.join(root, DIR)].concat(active ? [PLUGIN_DIR] : []);
+  const dirs = [path.join(root, DIR), stateDir(root)].concat(active ? [PLUGIN_DIR] : []);
   if (FILE_MUTATORS.has(tool)) {
     const t = targetPaths(tool, input);
     if (t) return t.some((p) => dirs.some((d) => inside(root, d, p)));
@@ -407,6 +502,10 @@ function renderNext(flow, state) {
     return [tag, ...runCheck(), 'It prints the verdict and the next action. If it prints STILL RUNNING, run it again. Everything else is blocked.'].join('\n');
   }
   if (k === 'call') {
+    if (fresh(state.inFlight) && state.inFlight.async) {
+      return `${tag}\nThe NEXT_ACTION (${a.tool}) is running in the background. Do not do its work yourself and do not start it again. ` +
+        'End your turn now; when it finishes, the harness records the result and gives you the next step.';
+    }
     if (fresh(state.inFlight)) return `${tag}\nThe NEXT_ACTION (${a.tool}) is in progress. Wait for it to return. Do not do its work yourself.`;
     return [tag, ...why, 'NEXT_ACTION — call exactly this tool with exactly these values, exactly once, now:',
       `  tool: ${toolName(a.tool)}`, `  params: ${JSON.stringify(a.params || {})}`,
@@ -426,7 +525,7 @@ function renderNext(flow, state) {
 
 module.exports = {
   DIR, PLUGIN_DIR, HARNESS_CLI, DEVIN_TOOLS, FILE_MUTATORS, NEVER_PASSIVE, DEFAULT_PASSIVE,
-  normTool, isKnownTool, findRoot, sp, readJson, writeJson, append, log, load, saveState, config, subagentMode, learn,
+  normTool, isKnownTool, findRoot, sp, stateDir, ensureShared, markStarted, clearMark, stateLost, readJson, readStrict, writeJson, append, log, load, saveState, config, subagentMode, learn, countsAsWork,
   sleep, alive, withLock, inside, inScope, globToRe, targetPaths, touchesHarness, harnessCmd, scopeViolation,
   paramsMismatch, kind, effectivePassive, isDup, shq, cli, handoffQuestion, renderNext, isHarnessMcp, registry, gateCmd, readOnlyShell, needsPlan,
 };

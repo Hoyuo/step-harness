@@ -40,7 +40,7 @@ function install(root, { has, out }) {
   const merged = strip(readHooks(root, out));
   for (const [ev, entries] of Object.entries(ours)) merged[ev] = [...(merged[ev] || []), ...entries];
   L.writeJson(hooksFile(root), merged);
-  fs.mkdirSync(path.join(root, L.DIR), { recursive: true });
+  L.ensureShared(root);
   out(`설치됨: ${hooksFile(root)}` + (has('--fail-closed') ? ' (PreToolUse fail_closed)' : ''));
   out(`상태 폴더: ${path.join(root, L.DIR)}  ← 라우팅 규칙은 여기에 router.json 으로 (예시: ${path.join(L.PLUGIN_DIR, 'router.example.json')})`);
   out('주의: 플러그인으로도 설치돼 있다면 hook 이 두 번 돈다. 둘 중 하나만 쓴다.');
@@ -53,6 +53,7 @@ function uninstall(root, { out }) {
 }
 function probe(root, { argv, out }) {
   const flag = L.sp(root, 'probe');
+  L.ensureShared(root);   // 이 폴더가 있어야 hook 이 이 프로젝트의 이벤트를 본다
   fs.mkdirSync(path.dirname(flag), { recursive: true });
   if (argv[1] === 'on') {
     fs.writeFileSync(flag, new Date().toISOString());
@@ -69,7 +70,15 @@ function doctor(root, { has, out }) {
   const hf = hooksFile(root);
   const proj = fs.existsSync(hf) && fs.readFileSync(hf, 'utf8').includes(MARK);
   out(`프로젝트 hook(.devin/hooks.v1.json): ${proj ? '설치됨' : '없음 (플러그인으로 설치했다면 정상)'}`);
-  const cfg = L.config(root);
+  out(`실행 상태 폴더: ${L.stateDir(root)}` + (L.stateDir(root) === path.join(path.resolve(root), L.DIR) ? '' : '  (작업 트리 밖 — git clean · stash 에 지워지지 않는다)'));
+  let cfg;
+  try { cfg = L.config(root); } catch (e) {
+    if (!e || !e.configError) throw e;
+    out(`⚠ ${e.message}`);
+    out('  → 이 파일을 고칠 때까지 hook 은 읽기 외의 호출을 모두 막는다 (설정이 없는 것으로 치면 게이트 · 완료 조건 · 쓰기 범위가 조용히 사라지기 때문이다).');
+    out('    JSON 문법을 확인할 것: 마지막 항목 뒤의 쉼표, 따옴표, 괄호 짝. 진행 중인 흐름을 버리려면 `harness.cjs reset`.');
+    return;
+  }
   out(`config: subagent_hooks=${cfg.subagent_hooks} (현재 동작: ${L.subagentMode(root)}) · wait=${JSON.stringify(cfg.wait)} · auto_approve_cli=${cfg.auto_approve_cli}`);
 
   const reg = L.registry(root);
@@ -150,7 +159,7 @@ function doctor(root, { has, out }) {
   if (verdict) {
     if (has('--apply')) {
       const f = L.sp(root, 'config.json');
-      L.writeJson(f, { ...(L.readJson(f, {}) || {}), subagent_hooks: verdict });
+      L.writeJson(f, { ...(L.readStrict(f) || {}), subagent_hooks: verdict });   // 읽지 못한 파일을 덮어쓰지 않는다 (읽지 못하면 위에서 이미 멈췄고, 여기서도 예외로 끝난다)
       out(`    config.json 에 subagent_hooks="${verdict}" 기록함.`);
     } else if (cfg.subagent_hooks !== verdict) out(`    적용: harness.cjs doctor --apply   (config.json 의 subagent_hooks 를 "${verdict}" 로)`);
   }
