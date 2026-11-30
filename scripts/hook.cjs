@@ -4,6 +4,8 @@
 //   PreToolUse       — NEXT_ACTION(도구+params 정확 일치)·읽기 전용 도구·하네스 CLI 만 통과. 나머지 차단
 //                      흐름이 없을 때: 읽기는 자유, 무언가를 바꾸려는 호출은 막고 계획(프로그램) 단계를 시작한다 (config.plan = "always")
 //   PostToolUse      — receipt 를 hook 이 기록(모델의 자가 보고 없음)하고, 갈 수 있는 데까지 자동 진행
+//   PostToolUseFailure — (Claude Code) 실패한 도구 호출. 위임 호출이면 실패한 receipt 로 기록한다
+//   SubagentStop     — (Claude Code) 백그라운드로 뜬 위임 작업자가 끝났다 → 그때 그 걸음의 receipt 를 기록한다
 //   UserPromptSubmit — 라우터(자연어 → flow, LLM 없음) · 매 턴 NEXT_ACTION 주입 · handoff 답 처리
 //   Stop             — 흐름이 끝나기 전에는 종료 불가. 판정이 끝나길 잠깐 기다렸다가 직접 다음 단계로 넘김
 //   SessionStart     — 세션 재개 시 NEXT_ACTION 재주입
@@ -20,8 +22,10 @@ const live = (flow, state) => !!(flow && state && (state.status === 'running' ||
 const isForeign = (state, ev) => !!(state.mainSession && ev.session_id && ev.session_id !== state.mainSession);
 
 // ───────── 출력
-function ctxOut(C, text) {
-  if (text) C.R.o.hookSpecificOutput = { ...(C.R.o.hookSpecificOutput || {}), hookEventName: C.ev.hook_event_name, additionalContext: text };
+function ctxOut(C, text) {   // 한 이벤트에서 두 번 부르면 이어 붙인다
+  if (!text) return;
+  const prev = C.R.o.hookSpecificOutput && C.R.o.hookSpecificOutput.additionalContext;
+  C.R.o.hookSpecificOutput = { ...(C.R.o.hookSpecificOutput || {}), hookEventName: C.ev.hook_event_name, additionalContext: prev ? `${prev}\n${text}` : text };
 }
 function blockTool(C, reason) { Object.assign(C.R.o, { decision: 'block', reason }); C.R.err = reason; C.R.code = 2; }
 function blockStop(C, reason) { Object.assign(C.R.o, { decision: 'block', reason }); }
@@ -118,7 +122,7 @@ function preToolUse(C) {
   };
 
   if (foreign) {   // 메인이 아닌 세션 = 위임된 작업자(서브에이전트) 또는 같은 폴더의 다른 세션
-    if (inFlight) return scoped('worker', true);
+    if (inFlight && !state.inFlight.agentId) return scoped('worker', true);   // 작업자가 누구인지 알면(agent_id — 메인과 같은 세션으로 온다) 다른 세션은 작업자가 아니다
     if (passiveBase.has(tool)) return pass('foreign-passive');
     return block('locked', 'the workspace is locked by a running flow that belongs to another session.', true);
   }
@@ -133,11 +137,17 @@ function preToolUse(C) {
       }
       return pass('next-action');
     }
-    // NEXT_ACTION 실행 중: 서브에이전트 호출이 메인과 같은 session_id 로 보이는 환경에서만 구분 없이 통과시킨다
-    if (inFlight && mode === 'same') return scoped('worker-same-session', true);
+    // NEXT_ACTION 실행 중. 작업자가 누구인지 알면(백그라운드로 뜬 위임 — 그 작업자의 agent_id) 그 작업자의 호출만 범위 안에서 통과시키고,
+    //   메인과 다른 서브에이전트의 호출은 아래의 보통 규칙(읽기만 허용)을 따른다.
+    //   모르면: 서브에이전트 호출이 메인과 같은 session_id 로 보이는 환경에서만 구분 없이 통과시킨다
+    if (inFlight && state.inFlight.agentId) { if (ev.agent_id && String(ev.agent_id) === state.inFlight.agentId) return scoped('worker', true); }
+    else if (inFlight && mode === 'same') return scoped('worker-same-session', true);
   } else if (k === 'work' && !state.workDone && (a.allow || []).includes(tool)) {
     state.idle = 0;
     return scoped('work', false);
+  } else if (k === 'work' && !state.workDone && a.call && tool === a.call.tool && !L.paramsMismatch(a.call.params, input, a.call.rewrite).length) {
+    // 작업으로 바뀐 스킬 걸음(steps.cjs skillLoaded): 같은 스킬을 같은 인자로 다시 싣는 것은 허용한다 (본문이 대화에서 사라졌을 수 있다). "한 일"로 세지는 않는다
+    return pass('skill-reload');
   } else if (k === 'work' && !state.workDone && a.allow_mcp && (tool === 'mcp_call_tool' || /^mcp__/.test(tool))) {
     // 작업 걸음의 MCP 도구: 무엇을 하는지는 알 수 없다. 입력에 파일 경로가 보이면 쓰기 범위만 지킨다
     state.idle = 0;
@@ -158,41 +168,113 @@ function preToolUse(C) {
 }
 
 // ───────── PostToolUse: receipt 는 모델이 아니라 hook 이 쓴다
-function postToolUse(C) {
+//   failed = 실패한 호출로 온 이벤트 (Claude Code 의 PostToolUseFailure: tool_response 없이 error 가 온다)
+//   quiet  = 설정 파일을 읽을 수 없는 동안: 결과는 기록하되(잃으면 같은 위임을 또 시키게 된다) 설정이 필요한 일(진행 · 스킬 걸음 바꾸기)은 하지 않는다
+function postToolUse(C, failed, quiet) {
   const { ev, root, tool, input } = C;
-  let got = false;
+  let got = false, tell = false;
   L.withLock(root, () => {
     const { flow, state } = L.load(root);
     if (!flow || !state || state.status !== 'running' || isForeign(state, ev)) return;
     const a = flow.actions[state.action];
     const k = L.kind(a);
     const r = ev.tool_response || {};
-    const ok = r.success !== false && !r.error;
-    if (k === 'call' && tool === a.tool && fresh(state, state.inFlight) && !fresh(state, state.receipt) && !L.paramsMismatch(a.params, input, a.rewrite).length) {
+    const ok = !failed && r.success !== false && !r.error;
+    const error = (failed ? ev.error : r.error) || null;
+    // 위임 호출의 결과는 메인이 부른 그 호출의 것만 친다 (서브에이전트 안에서 같은 도구를 부른 것은 agent_id 가 붙어 온다)
+    if (k === 'call' && tool === a.tool && !ev.agent_id && fresh(state, state.inFlight) && !fresh(state, state.receipt) && !L.paramsMismatch(a.params, input, a.rewrite).length) {
+      const worker = r.agentId || r.agent_id;
+      const launched = ok && worker && (r.isAsync === true || r.status === 'async_launched');
+      // 백그라운드로 뜬 위임: 도구는 작업자를 띄우자마자 돌아온다. 아직 아무 일도 하지 않았다 → 끝난 것으로 치지 않고, 그 작업자가 끝났다는 이벤트(SubagentStop)를 기다린다.
+      //   다만 그 이벤트가 이 이벤트보다 먼저 처리됐다면(subagentStop 이 적어 둔다) 이미 끝난 것이다 → 아래의 보통 기록으로 간다
+      if (launched && !(state.inFlight.ended || []).includes(String(worker))) {
+        state.inFlight = { ...state.inFlight, agentId: String(worker), async: true, sid: ev.session_id || null };
+        L.saveState(root, state);
+        L.log(root, { ev: 'PostToolUse', tool, action: a.id, background: String(worker) });
+        tell = true;
+        return;
+      }
+      // 서브에이전트에서 돌지 않는 스킬인가: 설정(skill_inline: true | false)으로 정했으면 그대로, 아니면 응답의 모양으로 판단한다.
+      //   Claude Code 의 스킬 도구는 본문을 싣고 { success, commandName } 만 돌려준다. 서브에이전트에서 돈 스킬에는 status("forked")가 붙는다.
+      //   (환경변수가 아니라 응답으로 판단한다: 다른 호스트의 hook 에 그 호스트의 환경변수가 없을 수 있다)
+      const inline = quiet ? false : L.config(root).skill_inline;
+      if (quiet && a.step && a.step.op === 'skill' && !launched && typeof r.commandName === 'string' && !r.status) return;   // 설정을 고친 뒤 이 걸음이 다시 지시된다
+      if (ok && !launched && a.step && a.step.op === 'skill' && (inline === true || (inline !== false && typeof r.commandName === 'string' && !r.status))) {
+        // 본문이 대화에 실렸을 뿐이다 → 그 지시를 범위 안에서 수행하는 작업 걸음으로 바꾼다 (steps.cjs)
+        L.saveState(root, { ...S.skillLoaded(root, flow, state), lastPromptId: ev.prompt_id || state.lastPromptId });
+        L.append(root, 'receipts.jsonl', { flow: flow.flow, run: state.run, action: a.id, tool, ok, loaded: true, sid: ev.session_id, pid: ev.prompt_id, input });
+        L.log(root, { ev: 'PostToolUse', tool, action: a.id, skill: 'loaded → work' });
+        tell = true;
+        return;
+      }
       Object.assign(state, { receipt: { seq: state.seq, ok, tool, at: new Date().toISOString() }, inFlight: null, lastPromptId: ev.prompt_id || state.lastPromptId });
       L.saveState(root, state);
       L.append(root, 'receipts.jsonl', { flow: flow.flow, run: state.run, action: a.id, attempt: (state.visits || {})[a.id], tool, ok,
-        sid: ev.session_id, pid: ev.prompt_id, input, error: r.error || null, output_tail: String(r.output || '').slice(-400) });
-      L.log(root, { ev: 'PostToolUse', tool, action: a.id, receipt: ok });
+        sid: ev.session_id, pid: ev.prompt_id, input, error, output_tail: String(r.output || '').slice(-400) });
+      L.log(root, { ev: ev.hook_event_name, tool, action: a.id, receipt: ok });
       got = true;
-    } else if (k === 'work' && !state.workDone && ok && ((a.allow || []).includes(tool) || (a.allow_mcp && (tool === 'mcp_call_tool' || /^mcp__/.test(tool)) && !L.isHarnessMcp(tool)))) {
+    } else if (k === 'work' && !state.workDone && ok && ((a.allow || []).includes(tool) || (a.allow_mcp && (tool === 'mcp_call_tool' || /^mcp__/.test(tool)))) && L.countsAsWork(root, flow, a, tool, input)) {
       const rc = fresh(state, state.receipt) ? state.receipt : { seq: state.seq, ok: true, tool: 'work', mutations: 0, at: new Date().toISOString() };
       rc.mutations += 1;
       state.receipt = rc;
       L.saveState(root, state);
     }
   });
-  if (!got) return;
-  J.settle(root, { trigger: 'post', waitMs: L.config(root).wait.post * 1000 });
+  if (quiet || (!got && !tell)) return;
+  if (got) J.settle(root, { trigger: 'post', waitMs: L.config(root).wait.post * 1000 });
   const { flow, state } = L.load(root);
   ctxOut(C, L.renderNext(flow, state));
+}
+// 백그라운드로 뜬 위임 작업자가 끝났다 (Claude Code: SubagentStop 에 그 작업자의 agent_id 가 온다) → 이제 그 걸음의 결과를 기록한다.
+//   다음 걸음은 메인에게 오는 다음 이벤트(작업 완료 알림 프롬프트 · 다음 도구 호출 · Stop)에서 알려진다.
+function subagentStop(C, quiet) {
+  const { ev, root } = C;
+  let got = false;
+  L.withLock(root, () => {
+    const { flow, state } = L.load(root);
+    if (!flow || !state || state.status !== 'running') return;
+    const f = state.inFlight;
+    if (!fresh(state, f) || !ev.agent_id || fresh(state, state.receipt)) return;
+    if (!f.async) {
+      // 위임 도구의 결과 이벤트보다 먼저 온 종료: 누가 끝났는지 적어 둔다. 그 결과 이벤트가 "백그라운드로 떴다"고 알려 오면 이미 끝난 것으로 친다 (postToolUse)
+      state.inFlight = { ...f, ended: [...(f.ended || []), String(ev.agent_id)].slice(-8) };
+      L.saveState(root, state);
+      return;
+    }
+    if (String(ev.agent_id) !== f.agentId) return;
+    const a = flow.actions[state.action];
+    Object.assign(state, { receipt: { seq: state.seq, ok: true, tool: f.tool, background: f.agentId, at: new Date().toISOString() }, inFlight: null });
+    L.saveState(root, state);
+    L.append(root, 'receipts.jsonl', { flow: flow.flow, run: state.run, action: a.id, attempt: (state.visits || {})[a.id], tool: f.tool, ok: true, background: f.agentId, sid: ev.session_id, pid: ev.prompt_id });
+    L.log(root, { ev: 'SubagentStop', tool: f.tool, action: a.id, receipt: true });
+    got = true;
+  });
+  if (!got || quiet) return;
+  J.settle(root, { trigger: 'post', waitMs: L.config(root).wait.post * 1000 });
+  // 이 이벤트의 출력은 메인에게 가지 않는다. 여기서 흐름이 끝났다면 메인은 아직 그 결과를 모른다 → 다음 프롬프트에서 한 번 알린다 (userPromptSubmit)
+  L.withLock(root, () => { const s = L.load(root).state; if (s && s.status === 'done') L.saveState(root, { ...s, unreported: true }); });
 }
 
 // ───────── UserPromptSubmit
 const ANSWERS = [[/^(retry|재시도|다시|다시\s*해|다시\s*시도)$/i, 'retry'], [/^(proceed|진행|진행해|통과|넘어가)$/i, 'proceed'], [/^(stop|중단|그만|취소)$/i, 'stop']];
+const HUMAN_CMD = /^\/?(?:harness|하네스)\s+(stop|reset|중단|status|상태)\s*$/i;
+const promptOf = (ev) => String(ev.prompt || ev.user_prompt || '').trim();   // 호스트에 따라 필드 이름이 다르다
+// 사람이 채팅에 "harness stop" 이라고 썼다 → 진행 중인 흐름을 끝낸다. 설정을 읽지 않는다 (설정 파일이 깨져 있어도 흐름은 버릴 수 있어야 한다)
+function userStop(root) {
+  let was = false;
+  L.withLock(root, () => {
+    let cur;
+    try { cur = L.load(root); } catch { return; }
+    if (!live(cur.flow, cur.state)) return;
+    L.saveState(root, { ...cur.state, status: 'stopped' });
+    was = true;
+  });
+  if (was) { J.killJudge(root); L.log(root, { ev: 'user-stop' }); }
+  return was;
+}
 function userPromptSubmit(C) {
   const { ev, root } = C;
-  const prompt = String(ev.prompt || ev.user_prompt || '').trim();   // 호스트에 따라 필드 이름이 다르다
+  const prompt = promptOf(ev);
   const word = prompt.replace(/^["'\s]+|["'\s.!~]+$/g, '');
   let { flow, state } = L.load(root);
   const active = live(flow, state);
@@ -200,18 +282,22 @@ function userPromptSubmit(C) {
   const inject = () => { ({ flow, state } = L.load(root)); ctxOut(C, L.renderNext(flow, state)); };
 
   // 사람용 명령: "harness stop" / "harness status"
-  const cmd = prompt.match(/^\/?(?:harness|하네스)\s+(stop|reset|중단|status|상태)\s*$/i);
+  const cmd = prompt.match(HUMAN_CMD);
   if (cmd) {
     if (/status|상태/i.test(cmd[1])) return ctxOut(C, active ? L.renderNext(flow, state) : '[step-harness] No flow is active. Tell the user so.');
-    if (active) {
-      L.withLock(root, () => { const s = L.load(root).state; L.saveState(root, { ...s, status: 'stopped' }); });
-      J.killJudge(root);
-      L.log(root, { ev: 'user-stop' });
-    }
+    userStop(root);
     return ctxOut(C, '[step-harness] The user stopped the flow. Harness restrictions are lifted. Acknowledge in one sentence.');
   }
   if (active && state.status === 'handoff') {
     const hit = ANSWERS.find(([re]) => re.test(word));
+    if (!hit && /^<task-notification>/.test(prompt)) {
+      // 백그라운드 작업이 끝났다는 알림도 이 이벤트로 온다. 그것은 사람의 답이 아니다 → 이 턴도 "넘긴 그 턴"으로 친다 (읽기 외 금지가 이어진다)
+      L.withLock(root, () => {
+        const s = L.load(root).state;
+        if (s && s.status === 'handoff' && s.handoff) L.saveState(root, { ...s, handoff: { ...s.handoff, promptId: ev.prompt_id || s.handoff.promptId }, lastPromptId: ev.prompt_id || s.lastPromptId });
+      });
+      return inject();
+    }
     if (!hit) {
       return ctxOut(C, `[step-harness] flow=${flow.flow} is paused: ${state.handoff.reason}. The user is in control now — follow the user's message. ` +
         'If the user has not been told yet, also tell them they can reply "retry", "proceed" or "stop" to resume the flow.');
@@ -229,18 +315,41 @@ function userPromptSubmit(C) {
   if (active) {
     // NEXT_ACTION 실행 중에 다른 session_id 로 온 프롬프트는 서브에이전트의 것일 수 있다 → 끼어들지 않는다.
     // 그 외에 다른 세션에서 온 프롬프트는 사람이 새 세션으로 돌아온 것 → 그 세션을 메인으로 삼는다.
-    if (isForeign(state, ev) && fresh(state, state.inFlight)) return;
+    //   (작업자가 누구인지 아는 경우 — 백그라운드로 뜬 위임 — 는 예외다: 그 작업자는 메인과 같은 session_id 로 온다. 다른 세션의 프롬프트는 사람이다)
+    if (isForeign(state, ev) && fresh(state, state.inFlight) && !state.inFlight.async) return;
     L.withLock(root, () => {
       const s = L.load(root).state;   // 메인의 새 턴 = 이전 턴의 도구 호출은 끝났다 → PostToolUse 없이 남은 실행 구간을 닫는다
       if (s.status !== 'running') return;
-      L.saveState(root, { ...s, inFlight: null, mainSession: ev.session_id || s.mainSession, lastPromptId: ev.prompt_id || s.lastPromptId });
+      const turn = { mainSession: ev.session_id || s.mainSession, lastPromptId: ev.prompt_id || s.lastPromptId };
+      const bg = fresh(s, s.inFlight) && s.inFlight.async ? s.inFlight : null;   // 백그라운드로 뜬 위임은 턴이 바뀌어도 계속 돈다 → 끝났다는 이벤트가 올 때까지 닫지 않는다
+      if (bg && isForeign(s, ev)) {
+        // 다른 세션이 이어받았다. 그 작업자는 앞의 세션에서 돌고 있었다 → 끝났는지 여기서는 알 수 없다. 추측해서 다시 시키거나 끝난 것으로 치지 않고 사람에게 묻는다
+        L.saveState(root, { ...F.handoff(flow, { ...s, ...turn }, `백그라운드로 띄운 ${bg.tool} 작업이 다른 세션에서 돌고 있었고, 끝났는지 확인할 수 없음`), mainSession: turn.mainSession });
+        return;
+      }
+      if (bg && /^<task-notification>/.test(prompt) && prompt.includes(bg.agentId)) {
+        // 그 작업자가 끝났다는 알림이 왔는데 끝났다는 이벤트(SubagentStop)는 받지 못했다 → 알림을 근거로 이 걸음의 결과를 기록한다
+        const failed = /<status>\s*(?:failed|error|killed|cancell?ed|stopped)/i.test(prompt);
+        L.saveState(root, { ...s, ...turn, inFlight: null, receipt: { seq: s.seq, ok: !failed, tool: bg.tool, background: bg.agentId, via: 'notification', at: new Date().toISOString() } });
+        L.log(root, { ev: 'UserPromptSubmit', tool: bg.tool, action: s.action, receipt: !failed, via: 'task-notification' });
+        return;
+      }
+      // 백그라운드 작업 완료 알림은 사람의 새 턴이 아니다 (도구 호출 사이에 끼어 오기도 한다) → 그것으로는 실행 구간을 닫지 않는다
+      const note = /^<task-notification>/.test(prompt) && fresh(s, s.inFlight) ? s.inFlight : null;
+      L.saveState(root, { ...s, ...turn, inFlight: bg || note });
     });
     J.settle(root, { trigger: 'prompt', waitMs: wait });
     return inject();
   }
 
-  // 계획 단계를 나중에(무언가를 바꾸려 할 때) 시작하게 되면 이 프롬프트가 그 과제(TASK)다
-  if (prompt) { try { L.writeJson(L.sp(root, 'last-prompt.json'), { prompt: prompt.slice(0, 4000), sid: ev.session_id || null, pid: ev.prompt_id || null, at: new Date().toISOString() }); } catch { /* 기록 실패로 막지 않는다 */ } }
+  // 메인이 보지 못한 사이(백그라운드 위임이 끝나면서) 흐름이 끝났다 → 그 결과를 이번 프롬프트에서 한 번 알린다
+  if (state && state.status === 'done' && state.unreported) {
+    L.withLock(root, () => { const s = L.load(root).state; if (s && s.unreported) L.saveState(root, { ...s, unreported: false }); });
+    ctxOut(C, L.renderNext(flow, state));
+  }
+  // 계획 단계를 나중에(무언가를 바꾸려 할 때) 시작하게 되면 이 프롬프트가 그 과제(TASK)다.
+  //   백그라운드 작업이 끝났다는 알림도 이 이벤트로 온다 (Claude Code: "<task-notification>…") — 그것은 사람의 과제가 아니므로 남기지 않는다
+  if (prompt && !/^<task-notification>/.test(prompt)) { try { L.writeJson(L.sp(root, 'last-prompt.json'), { prompt: prompt.slice(0, 4000), sid: ev.session_id || null, pid: ev.prompt_id || null, at: new Date().toISOString() }); } catch { /* 기록 실패로 막지 않는다 */ } }
 
   // 라우터: 자연어 → flow (정규식 규칙. 판단은 코드가 한다)
   // 프로젝트 규칙이 먼저: 프로젝트 규칙에 맞는 게 있으면 플러그인 기본 규칙은 보지 않는다
@@ -306,6 +415,23 @@ function stop(C) {
     return;
   }
 
+  // 백그라운드 위임을 기다리는 중에 그것을 띄운 세션이 멈추려 한다. 그 작업자가 아직 도는지는 이 이벤트가 알려준다 (Claude Code: background_tasks).
+  //   목록에 없는데 끝났다는 이벤트(SubagentStop)도 받지 못했다면 — 작업자가 죽었거나 그 이벤트를 놓쳤다 — 더 기다리지 않는다:
+  //   실패한 호출로 기록해서 프로그램이 정한 길(r.ok === false)로 가게 한다. (이것이 없으면 그 걸음은 실행 구간의 시간 한도까지 "백그라운드에서 도는 중"으로 남는다)
+  const bg = fresh(state, state.inFlight) && state.inFlight.async ? state.inFlight : null;
+  if (bg && Array.isArray(ev.background_tasks) && (!bg.sid || !ev.session_id || bg.sid === ev.session_id)
+    && !ev.background_tasks.some((t) => t && String(t.id) === bg.agentId && !/^(?:completed|done|finished|failed|error|killed|cancell?ed|stopped)$/i.test(String(t.status || '')))) {
+    const until = Date.now() + 3000;   // 끝났다는 이벤트가 지금 막 처리되는 중일 수 있다 → 잠깐 기다려 본다
+    while (Date.now() < until) { const s = L.load(root).state; if (!s || !fresh(s, s.inFlight)) break; L.sleep(100); }
+    L.withLock(root, () => {
+      const s = L.load(root).state;
+      if (!s || s.status !== 'running' || !fresh(s, s.inFlight) || !s.inFlight.async || fresh(s, s.receipt)) return;
+      L.saveState(root, { ...s, inFlight: null, receipt: { seq: s.seq, ok: false, tool: bg.tool, background: bg.agentId, lost: true, at: new Date().toISOString() } });
+      L.log(root, { ev: 'Stop', tool: bg.tool, action: s.action, receipt: false, why: 'background-worker-gone' });
+    });
+    ({ flow, state } = L.load(root));
+    if (!live(flow, state)) return;
+  }
   const cfg = L.config(root);
   let midFlight = false;
   L.withLock(root, () => {
@@ -315,7 +441,7 @@ function stop(C) {
       // NEXT_ACTION 실행 구간 중의 Stop. 서브에이전트의 종료일 수도, PostToolUse 없이 끝난(취소 등) 메인의 종료일 수도 있다.
       //   기본: 건드리지 않는다 (종료 허용). 메인이었다면 다음 프롬프트에서 실행 구간을 닫고 NEXT_ACTION 을 다시 준다.
       //   PostToolUse 가 원래 안 오는 환경이면 config.assume_done_on_stop 으로 "호출됨"으로 친다 (성공 여부는 어차피 check 가 판정).
-      if (!cfg.assume_done_on_stop) { midFlight = true; return; }
+      if (!cfg.assume_done_on_stop || s.inFlight.async) { midFlight = true; return; }   // 백그라운드 위임은 끝났다는 이벤트가 따로 온다 → 멈춤으로 추정하지 않는다
       if (!fresh(s, s.receipt)) s.receipt = { seq: s.seq, ok: true, tool: s.inFlight.tool, assumed: true, at: new Date().toISOString() };
       s.inFlight = null;
     }
@@ -398,17 +524,73 @@ function optIn(ev) {
   const prompt = String(ev.prompt || ev.user_prompt || '').trim();
   return !!(r && Array.isArray(r.routes) && r.routes.some((x) => { try { return new RegExp(x.when, 'i').test(prompt); } catch { return false; } }));
 }
+// 이 프로젝트에 관여하는가: <project>/.step-harness/ 가 있다, 또는 (그 폴더가 지워졌더라도) 진행 중인 흐름이 남아 있다.
+//   실행 상태는 작업 트리 밖에 있으므로, 걸음 도중에 `git clean` 등으로 폴더가 지워져도 그 흐름은 끝까지 강제된다.
+function engaged(root) {
+  if (fs.existsSync(path.join(root, L.DIR))) return true;
+  try { const { flow, state } = L.load(root); return live(flow, state); } catch { return true; }   // 상태를 읽지 못하면 관여한다 (fail-closed)
+}
+// 설정 파일을 읽을 수 없다. 설정이 없는 것으로 치면 게이트 · 완료 조건 · 쓰기 범위가 조용히 사라진다 → 고칠 때까지 읽기 외의 호출을 막고 사람에게 알린다.
+//   (진행 중인 흐름을 버리려면 사람이 터미널에서 `harness.cjs reset` 을 쓴다. 그 명령은 설정을 읽지 않는다)
+const readOnlyCall = (C) => L.DEFAULT_PASSIVE.includes(C.tool) || C.tool === 'ask_user_question' ||
+  (C.tool === 'exec' && (L.readOnlyShell(C.input.command) || !!L.harnessCmd(C.root, C.input.command)));
+function configBroken(C, e) {
+  const { ev, root, tool } = C;
+  const name = ev.hook_event_name;
+  const what = `[step-harness] ${e.message}. Until that file is fixed, nothing may be changed in this project.`;
+  // 어느 걸음에서 읽을 수 없게 됐는지 적어 둔다: 사람이 그 파일을 고치는 것은 하네스가 시킨 일이므로, 그 걸음의 범위 검사는 그 수정을 문제 삼지 않는다 (steps.cjs)
+  L.withLock(root, () => { try { const s = L.load(root).state; if (s && s.status === 'running' && s.cfgBroken !== s.seq) L.saveState(root, { ...s, cfgBroken: s.seq }); } catch { /* 상태도 읽지 못함 */ } });
+  // 이미 시작된 호출의 결과는 설정 없이도 기록한다 (잃으면, 설정을 고친 뒤 같은 위임을 또 시키게 된다). 진행은 설정을 고친 뒤의 다음 이벤트가 한다
+  if (name === 'PostToolUse') return postToolUse(C, false, true);
+  if (name === 'PostToolUseFailure') return postToolUse(C, true, true);
+  if (name === 'SubagentStop') return subagentStop(C, true);
+  if (name === 'UserPromptSubmit' || name === 'SessionStart') {
+    const cmd = name === 'UserPromptSubmit' && promptOf(ev).match(HUMAN_CMD);
+    if (cmd && !/status|상태/i.test(cmd[1])) {   // "harness stop" 은 설정이 깨져 있어도 듣는다
+      userStop(root);
+      ctxOut(C, `[step-harness] The user stopped the flow. But ${e.message}: changes stay blocked until that file is fixed. Tell the user both things.`);
+    } else ctxOut(C, `${what}\nTell the user exactly that and stop. Do not try to fix harness files yourself.`);
+    if (!C.devin) C.R.o.systemMessage = what;   // 사람 화면에도 보이게 (Claude Code)
+    return;
+  }
+  if (name !== 'PreToolUse' || readOnlyCall(C)) return;
+  L.log(root, { ev: 'PreToolUse', sid: ev.session_id, tool, decision: 'block', why: 'config-unreadable' });
+  blockTool(C, `[step-harness] BLOCKED ${tool}: ${e.message}. Do not continue and do not try to fix harness files yourself. Tell the user to fix that file.`);
+}
+// 흐름을 시작했다는 표식은 있는데 실행 상태가 어디에도 없다 = 상태가 지워졌다 (예: 걸음 도중에 .git 을 지우고 다시 만듦 — lib.cjs stateLost).
+//   무엇이 진행 중이었는지 알 수 없다 → 조용히 풀어 주지 않는다. 사람이 "harness stop"(또는 터미널의 reset)으로 정리할 때까지 읽기 외의 호출을 막는다
+function stateGone(C) {
+  const { ev, root, tool } = C;
+  const name = ev.hook_event_name;
+  const what = '[step-harness] A flow was started in this project, but its harness state is gone (deleted, for example together with the .git folder). ' +
+    'What was in progress cannot be known, so nothing may be changed until the user clears this by typing "harness stop".';
+  if (name === 'UserPromptSubmit' || name === 'SessionStart') {
+    const cmd = name === 'UserPromptSubmit' && promptOf(ev).match(HUMAN_CMD);
+    if (cmd && !/status|상태/i.test(cmd[1])) { L.clearMark(root); return ctxOut(C, '[step-harness] Cleared. Harness restrictions are lifted. Acknowledge in one sentence.'); }
+    ctxOut(C, `${what}\nTell the user exactly that and stop.`);
+    if (!C.devin) C.R.o.systemMessage = what;
+    return;
+  }
+  if (name !== 'PreToolUse' || readOnlyCall(C)) return;
+  blockTool(C, `[step-harness] BLOCKED ${tool}: the harness state of a started flow is gone. Do not continue. Tell the user; they can clear this by typing "harness stop".`);
+}
 function handle(ev, env = process.env) {
   const R = { code: 0, o: {}, err: '' };
   const root = L.findRoot(env.DEVIN_PROJECT_DIR || env.CLAUDE_PROJECT_DIR || ev.cwd);
-  if (!fs.existsSync(path.join(root, L.DIR)) && !optIn(ev)) return R;   // 이 프로젝트는 하네스를 쓰지 않는다
+  if (!engaged(root) && !optIn(ev)) return R;   // 이 프로젝트는 하네스를 쓰지 않는다
   const C = { ev, env, root, R, tool: L.normTool(ev.tool_name || ''), input: ev.tool_input || {}, devin: !!(env.DEVIN_PROJECT_DIR || env.DEVIN_PLUGIN_ROOT),
     src: env.STEP_HARNESS_HOOK ? `hook:${env.STEP_HARNESS_HOOK}` : 'plugin' };   // 어느 등록이 부른 hook 인가 (같은 이벤트가 두 등록에서 두 번 오는 경우의 판별용)
   try {
     probe(C);
+    if (L.stateLost(root)) { stateGone(C); return R; }
+    let broken = null;
+    try { L.config(root); } catch (e) { if (!e || !e.configError) throw e; broken = e; }
+    if (broken) { configBroken(C, broken); return R; }
     switch (ev.hook_event_name) {
       case 'PreToolUse': L.withLock(root, () => preToolUse(C)); announce(C); break;
-      case 'PostToolUse': postToolUse(C); announce(C); break;
+      case 'PostToolUse': postToolUse(C, false); announce(C); break;
+      case 'PostToolUseFailure': postToolUse(C, true); announce(C); break;   // Claude Code: 실패한 도구 호출은 PostToolUse 가 아니라 이 이벤트로 온다
+      case 'SubagentStop': subagentStop(C); break;
       case 'UserPromptSubmit': userPromptSubmit(C); break;
       case 'Stop': stop(C); break;
       case 'SessionStart': sessionStart(C); break;

@@ -114,7 +114,7 @@ function addCommitted(root, before, after) {
 //   · 앞 목록에 있던 파일: 지금 다시 재서 그때와 다르면 바뀐 것 (git 의 목록에서 사라졌는지는 보지 않는다 —
 //     커밋만 해도 목록에서 사라지지만 파일은 그대로다. 반대로 내용을 되돌렸으면 서명이 달라진다)
 //   · 뒤 목록에 새로 나타난 파일: 앞에서는 깨끗했다는 뜻이므로 바뀐 것
-function changedOutside(root, before, after, scope) {
+function changedOutside(root, before, after, scope, ignore = []) {
   const res = scope.map((g) => L.globToRe(g));
   const here = real(root);
   const out = [];
@@ -122,6 +122,7 @@ function changedOutside(root, before, after, scope) {
     const abs = path.resolve(here, p);
     if (before.has(p) && before.get(p) === sigOf(abs)) continue;
     if (p.startsWith(`${L.DIR}/`) && !/\/(config|router)\.json$/.test(p)) continue;   // 하네스가 실행 중에 쓰는 파일
+    if (ignore.includes(p)) continue;   // 이번 걸음에서만 눈감아 주는 경로 (steps.cjs: 읽을 수 없게 된 설정 파일을 사람이 고친 경우)
     const names = isRepoDir(abs) ? [p, `${p}/`] : [p];   // 저장소인 폴더는 한 덩어리 → 범위가 그 폴더 전체(예: vendor/lib/**)를 덮으면 범위 안
     if (!p.startsWith('../') && names.some((q) => res.some((re) => re.test(q)))) continue;
     out.push(p);
@@ -139,15 +140,16 @@ function begin(root, seq) {
   L.writeJson(f, { seq, head: snap.head, files: [...snap] });
   return true;
 }
-// 단계가 끝났을 때. 반환: null(검사 안 함) | { unknown: true }(git 이 답하지 못함) | { outside: [경로…] }
-function end(root, seq, scope) {
+// 단계가 끝났을 때. 반환: null(검사 안 함) | { unknown: true }(확인할 수 없음) | { outside: [경로…] }
+//   expected = 이 단계에 들어갈 때 목록을 남겼다 (상태에 적혀 있다). 그런데 그 목록이 없거나 다른 단계의 것이면 "검사 안 함"이 아니라 확인할 수 없는 것이다
+function end(root, seq, scope, expected, ignore) {
   const saved = L.readJson(L.sp(root, FILE), null);
-  if (!saved || saved.seq !== seq) return null;
+  if (!saved || saved.seq !== seq) return expected ? { unknown: true } : null;
   const before = new Map(saved.files);
   before.head = saved.head;
   const after = snapshot(root);
   if (!after || !addCommitted(root, before, after)) return { unknown: true };   // 확인할 수 없으면 통과로 치지 않는다 (색인을 망가뜨려 검사를 건너뛰게 하지 못하도록)
-  return { outside: changedOutside(root, before, after, scope) };
+  return { outside: changedOutside(root, before, after, scope, ignore || []) };
 }
 
 module.exports = { snapshot, addCommitted, changedOutside, begin, end };

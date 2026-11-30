@@ -25,6 +25,29 @@
         ]
       }
     ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "STEP_HARNESS_HOOK=claude-layout node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.cjs\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "STEP_HARNESS_HOOK=claude-layout node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.cjs\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [

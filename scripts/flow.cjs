@@ -194,8 +194,7 @@ function start(root, file, given = {}, opts = {}) {
   state = enter(flow, state, flow.start);
   L.writeJson(L.sp(root, 'flow.json'), flow);
   L.saveState(root, state);
-  const gi = L.sp(root, '.gitignore');   // 실행 상태는 커밋 대상이 아니다 (규칙·설정 파일만 공유)
-  if (!fs.existsSync(gi)) { try { fs.writeFileSync(gi, '*\n!.gitignore\n!router.json\n!config.json\n'); } catch { /* 무시 */ } }
+  L.markStarted(root, state.run);   // <project>/.step-harness/ 가 있어야 hook 이 관여한다. 그 안의 판정 출력은 커밋 대상이 아니다. 시작했다는 표식도 여기에 남긴다 (lib.cjs)
   L.log(root, { ev: 'start', flow: flow.flow, run: state.run, args: given, file });
   return { flow, state };
 }
@@ -223,8 +222,7 @@ function startProgram(root, opts = {}) {
   state = enter(flow, state, 'program');
   L.writeJson(L.sp(root, 'flow.json'), flow);
   L.saveState(root, state);
-  const gi = L.sp(root, '.gitignore');
-  if (!fs.existsSync(gi)) { try { fs.writeFileSync(gi, '*\n!.gitignore\n!router.json\n!config.json\n'); } catch { /* 무시 */ } }
+  L.markStarted(root, state.run);
   L.log(root, { ev: 'start', flow: 'program', run: state.run, task });
   return { flow, state };
 }

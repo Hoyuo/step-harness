@@ -16,7 +16,10 @@ pre()  { printf '{"hook_event_name":"PreToolUse","session_id":"%s","prompt_id":"
 post() { printf '{"hook_event_name":"PostToolUse","session_id":"%s","prompt_id":"%s","tool_name":"%s","tool_input":%s,"tool_response":%s}' "$1" "$2" "$3" "$4" "${5:-$OKR}"; }
 ups()  { printf '{"hook_event_name":"UserPromptSubmit","session_id":"%s","prompt_id":"%s","prompt":"%s"}' "$1" "$2" "$3"; }
 stopev() { printf '{"hook_event_name":"Stop","session_id":"%s","prompt_id":"%s","stop_hook_active":false}' "$1" "$2"; }
-st() { node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1]+"/.step-harness/state.json","utf8"));console.log(eval(process.argv[2]))' "$W" "$1"; }
+export LIB="$HERE/scripts/lib.cjs"
+# 실행 상태는 git 저장소면 <git 폴더>/.step-harness/ 에, 아니면 <project>/.step-harness/ 에 있다 → 위치는 lib 에 묻는다
+st() { node -e 'const s=JSON.parse(require("fs").readFileSync(require(process.env.LIB).sp(process.argv[1],"state.json"),"utf8"));console.log(eval(process.argv[2]))' "$W" "$1"; }
+sdir() { node -e 'console.log(require(process.env.LIB).stateDir(process.argv[1]))' "$W"; }
 jq_() { node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(eval(process.argv[2]))' "$1" "$2"; }
 SK='{"skill":"eats-write-unit-test","args":".step-harness/last-report.txt"}'
 EDIT_IN='{"file_path":"lib/a.dart","old":"a","new":"b"}'
@@ -842,6 +845,224 @@ pws; out=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params"
   "{\"jsonrpc\":\"2.0\",\"id\":\"step-harness-roots\",\"result\":{\"roots\":[{\"uri\":\"file://$W\"}]}}" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","arguments":{}}}' \
   | (cd "$HERE" && env -u DEVIN_PROJECT_DIR -u CLAUDE_PROJECT_DIR -u STEP_HARNESS_ROOT node scripts/mcp.cjs))
 has "MCP: 클라이언트에 작업 폴더를 묻는다 (roots/list)" "$out" '"method":"roots/list"'; has "MCP: 알려준 폴더의 등록부를 쓴다" "$out" 'check(gate: \"cc\")'
+
+echo "[R] 실제 Claude Code 세션(2.1.332)에서 기록한 이벤트 모양과 순서: prompt_id 가 있고, 서브에이전트의 호출에는 agent_id 가 붙는다"
+rev() { printf '{"hook_event_name":"%s","session_id":"c1","prompt_id":"%s","cwd":"%s","tool_name":"%s","tool_input":%s%s}' "$1" "$2" "$W" "$3" "$4" "${5:-}"; }   # 이벤트 · prompt_id · 도구 · 입력 · [덧붙일 필드]
+rups() { printf '{"hook_event_name":"UserPromptSubmit","session_id":"c1","prompt_id":"%s","cwd":"%s","prompt":"%s"}' "$1" "$W" "$2"; }
+rstop() { printf '{"hook_event_name":"Stop","session_id":"c1","prompt_id":"%s","cwd":"%s","stop_hook_active":false}' "$1" "$W"; }
+rsub() { printf '{"hook_event_name":"SubagentStop","session_id":"c1","prompt_id":"%s","cwd":"%s","agent_id":"%s","agent_type":"fixer","stop_hook_active":false}' "$1" "$W" "$2"; }
+BASH_OK=',"tool_response":{"stdout":"","stderr":"","interrupted":false,"isImage":false}'
+wstart() { chook "$(rups p1 "프로그램: $1")" >/dev/null; node "$CLI" execute "$WPROG" >/dev/null; }
+
+# (1) 작업 걸음: "한 일"로 세는 것은 무언가를 바꿀 수 있는 호출뿐이다. 끝났다고 알리는 check · 읽기만 하는 명령은 세지 않는다
+pws; wstart '버튼 추가'
+out=$(node "$CLI" check); has "아무것도 하지 않고 check → NOT DONE" "$out" 'nothing has been changed'
+chook "$(rev PostToolUse p1 Bash "$(chk check)" "$BASH_OK")" >/dev/null
+out=$(node "$CLI" check); has "check 를 한 번 더 불러도 NOT DONE (check 호출은 한 일이 아니다)" "$out" 'nothing has been changed'; is "걸음은 그대로" "$(st s.status):$(st s.action)" "running:step1"
+for c in 'ls -la lib' 'git status' 'cat lib/a.dart | head -5'; do chook "$(rev PostToolUse p1 Bash "{\"command\":\"$c\"}" "$BASH_OK")" >/dev/null; done
+chook "$(rev PostToolUse p1 Read '{"file_path":"lib/a.dart"}' ',"tool_response":{}')" >/dev/null
+out=$(node "$CLI" check); has "읽기만 하는 셸 · 읽기 도구도 세지 않는다" "$out" 'nothing has been changed'
+out=$(chook "$(rstop p1)"); has "그대로 멈추려 하면 차단" "$out" 'You cannot stop yet'
+chook "$(rev PostToolUseFailure p1 Bash '{"command":"npm run build"}' ',"error":"Exit code 1","is_interrupt":false')" >/dev/null
+out=$(node "$CLI" check); has "실패한 명령(PostToolUseFailure)도 세지 않는다" "$out" 'nothing has been changed'
+chook "$(rev PostToolUse p1 Bash '{"command":"npm run build"}' "$BASH_OK")" >/dev/null; is "무언가를 바꿀 수 있는 명령은 센다" "$(st s.receipt.mutations)" 1
+out=$(node "$CLI" check); has "그 뒤의 check 는 걸음을 끝낸다" "$out" 'DONE: claimed'
+pws; setcfg 'c.passive_tools=["mcp__docs__search"]'; wstart 'MCP'
+chook "$(rev PostToolUse p1 mcp__docs__search '{"q":"x"}' ',"tool_response":{}')" >/dev/null
+out=$(node "$CLI" check); has "읽기 전용으로 등록한 MCP 도구는 세지 않는다" "$out" 'nothing has been changed'
+chook "$(rev PostToolUse p1 mcp__jira__create_issue '{"title":"x"}' ',"tool_response":{}')" >/dev/null; is "그 밖의 MCP 도구는 센다" "$(st s.receipt.mutations)" 1
+
+# (2) 스킬 걸음: 서브에이전트에서 돌지 않는 스킬은 본문이 실리자마자 도구가 돌아온다 (0.1초). 그때 걸음을 끝내지 않고, 그 지시를 수행하는 작업으로 바꾼다
+SKPROG='async (h) => { await h.skill("eats-write-unit-test", "make lib/done.txt", { scope: ["lib/**"] }); const r = await h.check("made"); if (r.pass) return h.done("made"); return h.handoff("gate failed"); }'
+SKI='{"skill":"eats-write-unit-test","args":"make lib/done.txt"}'
+skws() { pws; setcfg 'c.gates.made={cmd:"test -f lib/done.txt",about:"file exists"}'; [ -n "${1:-}" ] && setcfg "$1"; chook "$(rups p1 '프로그램: 스킬로 만들기')" >/dev/null; node "$CLI" execute "$SKPROG" >/dev/null; }
+skws; cexp "스킬 걸음: 지시된 스킬 호출 허용" 0 "$(rev PreToolUse p1 Skill "$SKI")"
+out=$(chook "$(rev PostToolUse p1 Skill "$SKI" ',"tool_response":{"success":true,"commandName":"eats-write-unit-test"}')")
+has "본문만 실리는 스킬: 그 지시를 수행하는 작업으로 바뀐다" "$out" 'has been loaded into this conversation'; has "쓰기 범위 안내" "$out" 'Writable paths: lib/**'
+is "걸음은 끝나지 않았고 게이트도 돌지 않았다" "$(st s.status):$(st s.action):$(st s.trace.length)" "running:step1:0"
+cexp "스킬이 시킨 수정: 범위 안 허용" 0 "$(rev PreToolUse p1 Write '{"file_path":"lib/done.txt","content":"x"}')"
+cexp "범위 밖은 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')"
+out=$(node "$CLI" check); has "스킬을 실은 것만으로는 걸음이 끝나지 않는다 (한 일이 아직 없다)" "$out" 'nothing has been changed'; is "여전히 그 걸음" "$(st s.action):$(st s.trace.length)" "step1:0"
+cexp "다른 스킬을 부르는 것은 차단" 2 "$(rev PreToolUse p1 Skill '{"skill":"other","args":"x"}')"
+cexp "같은 스킬을 같은 인자로 다시 싣는 것은 허용 (본문이 대화에서 사라졌을 수 있다)" 0 "$(rev PreToolUse p1 Skill "$SKI")"
+chook "$(rev PostToolUse p1 Skill "$SKI" ',"tool_response":{"success":true,"commandName":"eats-write-unit-test"}')" >/dev/null; out=$(node "$CLI" check); has "다시 실은 것도 한 일로 세지 않는다" "$out" 'nothing has been changed'
+echo x > lib/done.txt; chook "$(rev PostToolUse p1 Write '{"file_path":"lib/done.txt","content":"x"}' ',"tool_response":{"filePath":"lib/done.txt"}')" >/dev/null
+out=$(node "$CLI" check); has "작업을 마친 뒤에야 게이트가 돈다 → 완료" "$out" 'DONE: made'; is "기록에는 스킬 걸음으로 남는다" "$(st 's.trace[0].op'):$(st 's.trace[0].result.ok')" "skill:true"
+skws; chook "$(rev PreToolUse p1 Skill "$SKI")" >/dev/null; echo x > lib/done.txt
+out=$(chook "$(rev PostToolUse p1 Skill "$SKI" ',"tool_response":{"success":true,"commandName":"eats-write-unit-test","status":"forked","agentId":"a9","result":"ok"}')")
+has "서브에이전트에서 돈 스킬(status=forked)은 결과가 왔을 때 걸음이 끝난다" "$out" 'DONE: made'
+skws 'c.skill_inline=false'; chook "$(rev PreToolUse p1 Skill "$SKI")" >/dev/null; echo x > lib/done.txt
+out=$(chook "$(rev PostToolUse p1 Skill "$SKI" ',"tool_response":{"success":true,"commandName":"eats-write-unit-test"}')"); has "skill_inline=false 로 예전 동작을 고를 수 있다" "$out" 'DONE: made'
+
+# (3) 서브에이전트 걸음: 백그라운드로 뜨면 도구는 띄우자마자 돌아온다 (status=async_launched). 그 작업자가 끝났다는 이벤트(SubagentStop)까지 걸음을 끝내지 않는다
+AGP='async (h) => { const r = await h.agent("fixer", "make lib/done.txt", { scope: ["lib/**"] }); if (r.ok) return h.done("fixed"); return h.handoff("subagent failed"); }'
+AGI='{"description":"d","prompt":"make lib/done.txt","subagent_type":"fixer"}'
+SUB=',"agent_id":"a1","agent_type":"fixer"'
+agws() { pws; chook "$(rups p1 '프로그램: 위임')" >/dev/null; node "$CLI" execute "$AGP" >/dev/null; }
+agws; cexp "위임 호출 허용" 0 "$(rev PreToolUse p1 Agent "$AGI")"
+out=$(chook "$(rev PostToolUse p1 Agent "$AGI" ',"tool_response":{"isAsync":true,"status":"async_launched","agentId":"a1","description":"d"}')")
+has "백그라운드로 뜬 위임: 끝난 것으로 치지 않고 기다리게 한다" "$out" 'running in the background'
+is "걸음 진행 중 (기록 없음)" "$(st s.status):$(st s.action):$(st s.trace.length):$(st s.inFlight.agentId)" "running:step1:0:a1"
+out=$(node "$CLI" check); has "기다리는 중의 check → NOT DONE" "$out" 'still in progress'
+cexp "그 작업자(agent_id)의 범위 안 쓰기 허용" 0 "$(rev PreToolUse p1 Write '{"file_path":"lib/done.txt","content":"x"}' "$SUB")"
+cexp "그 작업자의 범위 밖 쓰기 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}' "$SUB")"
+cexp "기다리는 동안 메인의 쓰기는 차단 (작업자가 누구인지 안다)" 2 "$(rev PreToolUse p1 Write '{"file_path":"lib/x.txt","content":"x"}')"
+cexp "다른 서브에이전트의 쓰기도 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"lib/x.txt","content":"x"}' ',"agent_id":"zz","agent_type":"other"')"
+cexp "메인의 읽기는 허용" 0 "$(rev PreToolUse p1 Read '{"file_path":"lib/a.dart"}')"
+out=$(chook "$(rstop p1)"); hasnt "기다리는 동안 메인이 턴을 끝내는 것은 막지 않는다" "$out" '"decision":"block"'
+chook "$(rups p1 '<task-notification>another task</task-notification>')" >/dev/null; is "다른 알림 프롬프트가 와도 기다림은 유지된다" "$(st '!!s.inFlight'):$(st s.action)" "true:step1"
+chook "$(rsub p1 zz)" >/dev/null; is "다른 서브에이전트의 종료는 이 걸음과 무관" "$(st s.status):$(st s.action)" "running:step1"
+chook "$(rsub p1 a1)" >/dev/null; is "그 작업자가 끝나면 걸음이 끝나고 프로그램이 이어진다" "$(st s.status):$(st 's.trace[0].result.ok')" "done:true"
+out=$(chook "$(rups p2 '<task-notification>a1 completed</task-notification>')"); has "메인이 보지 못한 사이 끝난 흐름의 결과를 다음 프롬프트에서 알린다" "$out" 'DONE: fixed'
+out=$(chook "$(rups p3 '다음 질문')"); hasnt "한 번만 알린다" "$out" 'DONE: fixed'
+chook "$(rev PreToolUse p3 Write '{"file_path":"lib/n.txt","content":"x"}')" >/dev/null 2>&1; has "알림 프롬프트는 다음 계획의 과제가 되지 않는다" "$(node "$CLI" next)" 'TASK: 다음 질문'
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null   # 포그라운드로 돈 위임: 결과가 왔을 때 끝난다 (전과 같다)
+out=$(chook "$(rev PostToolUse p1 Agent "$AGI" ',"tool_response":{"status":"completed","agentId":"a1","content":[]}')"); has "포그라운드 위임(status=completed)은 결과가 왔을 때 끝난다" "$out" 'DONE: fixed'
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null   # 서브에이전트가 안에서 같은 도구를 부른 것의 결과는 이 걸음의 결과가 아니다
+chook "$(rev PostToolUse p1 Agent "$AGI" ',"tool_response":{"status":"completed"},"agent_id":"a1","agent_type":"fixer"')" >/dev/null; is "서브에이전트 안에서 온 결과 이벤트는 치지 않는다" "$(st s.status):$(st '!!s.receipt')" "running:false"
+
+# (4) 실패한 위임 호출: Claude Code 는 PostToolUse 대신 PostToolUseFailure 를 보낸다 → 프로그램이 r.ok=false 를 받는다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null
+out=$(chook "$(rev PostToolUseFailure p1 Agent "$AGI" ',"error":"Agent type fixer not found","is_interrupt":false')")
+has "위임 호출 실패 → 프로그램의 분기대로 (사람에게)" "$out" 'PAUSED'; is "프로그램이 정한 사유" "$(st s.handoff.reason)" 'subagent failed'; is "기록: ok=false" "$(st 's.trace[0].result.ok')" false
+is "Claude Code 용 hook 등록에 두 이벤트가 있다" "$(jq_ "$HERE/hooks/hooks.json" '["PostToolUseFailure","SubagentStop"].every((k) => Array.isArray(s.hooks[k]))')" true
+
+# (5) 설정 파일을 읽을 수 없으면(쉼표 하나) 설정이 없는 것으로 치지 않는다: 고칠 때까지 읽기 외의 호출을 막고 사람에게 알린다
+BADCFG='{ "gates": { "cc": "bash gate.sh" }, "done_when": ["cc"], "writable": ["lib/**"], "work_shell": false, }'
+pws; printf '%s\n' "$BADCFG" > .step-harness/config.json
+out=$(chook "$(rups p1 'lib 에 버튼 추가')"); has "프롬프트마다 이유를 알린다" "$out" 'config.json cannot be read'; has "사람 화면에도 보인다 (systemMessage)" "$out" '"systemMessage"'
+cexp "설정을 읽을 수 없는 동안: 수정 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')"
+cexp "설정을 읽을 수 없는 동안: 셸 차단" 2 "$(rev PreToolUse p1 Bash '{"command":"npm test"}')"
+cexp "설정 파일을 모델이 고치는 것도 차단" 2 "$(rev PreToolUse p1 Edit '{"file_path":".step-harness/config.json","old_string":"a","new_string":"b"}')"
+cexp "읽기는 허용" 0 "$(rev PreToolUse p1 Read '{"file_path":"lib/a.dart"}')"; cexp "읽기만 하는 셸도 허용" 0 "$(rev PreToolUse p1 Bash '{"command":"cat .step-harness/config.json"}')"
+expect "Devin 형식에서도 차단" 2 "$(pre s1 p1 edit "$EDIT_IN")"
+is "흐름을 시작하지 않는다" "$([ -f "$(sdir)/state.json" ] && echo y || echo n)" n
+out=$(node "$CLI" plan); is "CLI 도 진행하지 않는다 (exit 1)" "$?" 1; has "CLI 가 이유를 알려준다" "$out" 'config.json cannot be read'
+out=$(node "$CLI" execute "$WPROG"); has "프로그램도 받지 않는다" "$out" 'config.json cannot be read'; is "받지 않았으므로 흐름 없음" "$([ -f "$(sdir)/state.json" ] && echo y || echo n)" n
+out=$(node "$CLI" doctor); has "doctor 가 무엇이 틀렸는지 알려준다" "$out" 'not valid JSON'
+node "$CLI" probe on >/dev/null; hook "$(ups m p1 'probe')" >/dev/null; node "$CLI" doctor --apply >/dev/null 2>&1
+is "doctor --apply 는 읽지 못한 설정을 덮어쓰지 않는다" "$(cat .step-harness/config.json)" "$BADCFG"
+echo '{"gates":{"cc":"bash gate.sh"},"writable":["lib/**"]}' > .step-harness/config.json
+out=$(chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" 2>&1); has "고치면 다시 계획 먼저로 돌아온다" "$out" 'nothing may be changed before a plan is accepted'
+pws; wstart '걸음 도중에 설정이 깨짐'; printf '{x' > .step-harness/config.json
+cexp "걸음 도중에 설정이 깨져도 풀리지 않는다 (범위 밖)" 2 "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')"
+cexp "고칠 때까지는 범위 안 수정도 막는다" 2 "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')"
+out=$(node "$CLI" reset); has "사람은 reset 으로 흐름을 버릴 수 있다 (설정을 읽지 않는 명령)" "$out" '중지됨'
+pws; echo '[1,2]' > .step-harness/config.json; cexp "객체가 아닌 설정도 읽을 수 없는 것으로 본다" 2 "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')"
+
+# (6) 실행 상태는 작업 트리 밖(git 폴더 아래)에 둔다 → git clean · stash 에 지워지지 않고, 흐름을 시작하기 전에도 작업 트리에 실행 파일이 생기지 않는다
+gws; hook "$(ups s1 p1 '이 함수가 뭐 하는 건지 알려줘')" >/dev/null
+is "흐름을 시작하기 전: git 에 보이는 하네스 파일이 없다" "$(git status --porcelain --untracked-files=all | grep -c step-harness)" 0
+hook "$(ups s1 p1 '프로그램: 정리')" >/dev/null; node "$CLI" execute "$WPROG" >/dev/null
+[ -f .git/.step-harness/state.json ] && [ -f .git/.step-harness/program.ts ] && [ ! -e .step-harness/state.json ] && ok "git 저장소: 실행 상태는 git 폴더 아래에 있다" || bad "실행 상태가 git 폴더 아래에 없다"
+is "작업 트리의 .step-harness 에는 설정 · 무시 목록 · 시작 표식만" "$(ls -A .step-harness | sort | tr '\n' ' ')" ".gitignore config.json flow-started router.json "
+expect "실행 상태 폴더에 쓰기 차단" 2 "$(pre s1 p1 write '{"file_path":".git/.step-harness/state.json","content":"{}"}')"
+expect "셸로도 차단" 2 "$(pre s1 p1 exec '{"command":"rm -rf .git/.step-harness"}')"
+hook "$(pre s1 p1 exec '{"command":"git clean -fdx"}')" >/dev/null; git clean -fdxq; hook "$(post s1 p1 exec '{"command":"git clean -fdx"}')" >/dev/null
+[ ! -e notes.txt ] && ok "(대조) git clean -fdx 가 미추적 파일을 지웠다" || bad "(대조) git clean 이 먹지 않음 — 이 테스트는 의미가 없다"
+is "git clean -fdx 뒤에도 흐름이 남아 있다" "$(st s.status):$(st s.action)" "running:step1"
+out=$(node "$CLI" check); is "그리고 그 명령이 지운 범위 밖 파일을 잡는다" "$(st s.status)" handoff; has "사유에 지워진 파일" "$(st s.handoff.reason)" 'notes.txt'
+pws; git init -q .   # 설정을 커밋하지 않은 저장소: git clean 이 작업 트리의 .step-harness 를 통째로 지운다
+hook "$(ups s1 p1 '프로그램: 정리')" >/dev/null; node "$CLI" execute "$WPROG" >/dev/null; git clean -fdxq
+[ ! -e .step-harness ] && ok "(대조) 작업 트리의 .step-harness 가 통째로 지워졌다" || bad "(대조) .step-harness 가 남아 있음 — 이 테스트는 의미가 없다"
+expect "그래도 진행 중인 흐름은 계속 강제된다 (범위 밖 수정 차단)" 2 "$(pre s1 p1 edit "$EDIT_OUT")"
+out=$(hook "$(stopev s1 p1)"); has "멈출 수도 없다" "$out" 'You cannot stop yet'
+hook "$(ups s1 p2 'harness stop')" >/dev/null; expect "흐름이 끝난 뒤에는, 폴더가 없는 프로젝트이므로 관여하지 않는다" 0 "$(pre s1 p2 edit "$EDIT_OUT")"
+gws; hook "$(ups s1 p1 '프로그램: 기록 삭제')" >/dev/null; node "$CLI" execute "$WPROG" >/dev/null; rm -f "$(sdir)/scope-before.json"
+hook "$(pre s1 p1 exec '{"command":"make gen"}')" >/dev/null; echo fixed >> lib/keep.txt; hook "$(post s1 p1 exec '{"command":"make gen"}')" >/dev/null; node "$CLI" check >/dev/null
+is "걸음 전의 기록이 사라졌으면 검사한 것으로 치지 않는다" "$(st s.status)" handoff; has "사유는 확인할 수 없다는 것" "$(st s.handoff.reason)" 'git 으로 변경을 확인할 수 없음'
+
+# (7) 위 여섯 가지를 고친 뒤 독립 검토에서 나온 경우들
+# 작업으로 바뀐 스킬 걸음을 사람이 retry 하면 스킬 호출부터 다시 한다 (그 본문이 지금의 대화에 남아 있다는 보장이 없다)
+skws; chook "$(rev PreToolUse p1 Skill "$SKI")" >/dev/null; chook "$(rev PostToolUse p1 Skill "$SKI" ',"tool_response":{"success":true,"commandName":"eats-write-unit-test"}')" >/dev/null
+for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; done; is "작업으로 바뀐 스킬 걸음에서 막힘 → handoff" "$(st s.status):$(st s.handoff.from)" "handoff:step1"
+out=$(chook "$(rups p2 'retry')"); has "retry → 스킬 호출부터 다시" "$out" 'tool: skill'; cexp "그 스킬 호출 허용" 0 "$(rev PreToolUse p2 Skill "$SKI")"
+# 응답의 모양으로 판단한다: 다른 호스트의 응답(commandName 없음)은 환경변수가 없어도 서브에이전트에서 돈 스킬로 본다
+skws; chook "$(rev PreToolUse p1 skill "$SKI")" >/dev/null; echo x > lib/done.txt
+out=$(chook "$(rev PostToolUse p1 skill "$SKI" ',"tool_response":{"success":true,"output":"ok","error":null}')"); has "호스트 환경변수가 없어도, 다른 모양의 응답은 작업으로 바꾸지 않는다" "$out" 'DONE: made'
+# 백그라운드 위임: 끝났다는 이벤트가 도구의 결과 이벤트보다 먼저 처리된 경우
+ASYNC=',"tool_response":{"isAsync":true,"status":"async_launched","agentId":"a1","description":"d"}'
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rsub p1 a1)" >/dev/null
+out=$(chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")"); has "종료가 먼저 온 작업자: 결과 이벤트에서 바로 끝난다" "$out" 'DONE: fixed'
+# 끝났다는 이벤트가 끝내 오지 않는 경우: 그 세션이 멈추려 할 때 작업자가 아직 도는지 본다 (background_tasks)
+rstopbg() { printf '{"hook_event_name":"Stop","session_id":"c1","prompt_id":"p1","cwd":"%s","stop_hook_active":false,"background_tasks":%s}' "$W" "$1"; }
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
+out=$(chook "$(rstopbg '[{"id":"a1","type":"subagent","status":"running"}]')"); is "작업자가 아직 돌고 있으면 계속 기다린다" "$(st s.status):$(st '!!s.inFlight')" "running:true"
+out=$(chook "$(rstopbg '[]')"); has "작업자가 사라졌는데 끝났다는 이벤트가 없으면: 실패한 호출로 기록하고 프로그램의 길로" "$out" 'PAUSED'
+is "프로그램이 정한 사유 (r.ok === false)" "$(st s.handoff.reason):$(st 's.trace[0].result.ok')" "subagent failed:false"
+# 그 작업자가 끝났다는 알림 프롬프트가 왔는데 SubagentStop 은 받지 못한 경우
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
+out=$(chook "$(rups p2 '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>')"); has "그 작업자의 완료 알림으로 걸음을 마친다" "$out" 'DONE: fixed'
+# 기다리는 중에 다른 세션이 이어받은 경우: 끝났는지 알 수 없다 → 사람에게 묻는다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
+out=$(printf '{"hook_event_name":"UserPromptSubmit","session_id":"c2","prompt_id":"q1","cwd":"%s","prompt":"어떻게 됐어?"}' "$W" | env -u DEVIN_PROJECT_DIR CLAUDE_PROJECT_DIR="$W" node "$HOOK" 2>/dev/null)
+has "다른 세션이 이어받으면 추측하지 않고 사람에게" "$out" 'PAUSED'; has "사유" "$(st s.handoff.reason)" '끝났는지 확인할 수 없음'
+# 설정을 읽을 수 없는 동안에도: 이미 시작된 위임의 결과는 기록하고, "harness stop" 은 듣는다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; cp .step-harness/config.json cfg.keep; printf '{x' > .step-harness/config.json
+chook "$(rev PostToolUse p1 Agent "$AGI" ',"tool_response":{"status":"completed","agentId":"a1"}')" >/dev/null; is "설정이 깨진 동안 온 결과도 기록된다" "$(st s.receipt.ok):$(st '!!s.inFlight')" "true:false"
+cp cfg.keep .step-harness/config.json; out=$(chook "$(rups p2 '계속')"); has "설정을 고치면 그 결과로 이어 간다 (같은 위임을 또 시키지 않는다)" "$out" 'DONE: fixed'
+pws; wstart '설정이 깨진 채로 중지'; printf '{x' > .step-harness/config.json
+out=$(chook "$(rups p2 'harness stop')"); is "설정이 깨져 있어도 harness stop 은 흐름을 끝낸다" "$(st s.status)" stopped; has "설정은 여전히 고쳐야 한다고 알린다" "$out" 'cannot be read'
+# 실행 상태의 위치는 ".git 이 있는가"만으로 정하지 않는다: 흐름이 도는 중에 저장소가 생겨도 그 흐름은 이어진다
+pws; wstart '저장소 만들기'; [ -f .step-harness/state.json ] && ok "(대조) git 저장소가 아니면 상태는 작업 트리에 있다" || bad "(대조) 상태가 작업 트리에 없음"
+chook "$(rev PreToolUse p1 Bash '{"command":"git init -q"}')" >/dev/null; git init -q .; chook "$(rev PostToolUse p1 Bash '{"command":"git init -q"}' "$BASH_OK")" >/dev/null
+is "걸음 도중에 git init 을 해도 흐름이 이어진다" "$(st s.status):$(st s.action)" "running:step1"
+cexp "범위 밖 수정은 여전히 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')"; out=$(node "$CLI" check); has "check 로 그 흐름을 끝낸다" "$out" 'DONE: claimed'
+wstart '다음 흐름'; [ -f .git/.step-harness/state.json ] && ok "그 흐름이 끝난 뒤의 새 흐름은 git 폴더 아래에서 시작한다" || bad "새 흐름의 상태가 git 폴더 아래에 없다"
+# 상태가 통째로 지워진 경우(.git 을 지우고 다시 만듦): 조용히 풀리지 않는다
+gws; hook "$(ups s1 p1 '프로그램: 저장소 다시 만들기')" >/dev/null; node "$CLI" execute "$WPROG" >/dev/null; rm -rf .git; git init -q .
+expect "실행 상태가 지워지면 읽기 외의 호출을 막는다" 2 "$(pre s1 p1 edit "$EDIT_IN")"; expect "읽기는 허용" 0 "$(pre s1 p1 read '{"file_path":"lib/a.dart"}')"
+out=$(hook "$(ups s1 p2 '계속해줘')"); has "사람에게 이유를 알린다" "$out" 'harness state is gone'
+out=$(node "$CLI" plan); is "CLI 도 새로 시작해서 덮지 않는다" "$?" 1
+out=$(hook "$(ups s1 p3 'harness stop')"); has "사람이 harness stop 으로 정리한다" "$out" 'Cleared'
+out=$(hook "$(pre s1 p3 edit "$EDIT_IN")"); has "정리한 뒤에는 보통의 계획 먼저로 돌아온다" "$out" 'nothing may be changed before a plan is accepted'
+# 표식은 "진행 중인 흐름이 있다"는 뜻이다: 흐름이 끝나면 없어진다 → 끝난 뒤에 .git 을 새로 만든 것만으로 막히지 않는다
+gstart() { hook "$(ups s1 p1 "프로그램: $1")" >/dev/null; node "$CLI" execute "$WPROG" >/dev/null; }
+gwork() { hook "$(pre s1 p1 exec '{"command":"make gen"}')" >/dev/null; echo fixed >> lib/keep.txt; hook "$(post s1 p1 exec '{"command":"make gen"}')" >/dev/null; }
+gws; gstart '끝나는 흐름'; [ -f .step-harness/flow-started ] && ok "진행 중에는 표식이 있다" || bad "진행 중인데 표식이 없다"
+gwork; out=$(node "$CLI" check); has "흐름 완료" "$out" 'DONE: claimed'; [ ! -e .step-harness/flow-started ] && ok "흐름이 끝나면 표식이 없어진다" || bad "끝난 흐름의 표식이 남아 있다"
+rm -rf .git; git init -q .; out=$(hook "$(pre s1 p2 edit "$EDIT_IN")"); has "끝난 뒤에 .git 을 새로 만들어도 보통의 계획 먼저" "$out" 'nothing may be changed before a plan is accepted'; hasnt "상태가 지워졌다고 막지 않는다" "$out" 'state of a started flow is gone'
+gws; gstart '사람이 멈추는 흐름'; hook "$(ups s1 p2 'harness stop')" >/dev/null; [ ! -e .step-harness/flow-started ] && ok "사람이 멈춰도 표식이 없어진다" || bad "멈춘 흐름의 표식이 남아 있다"
+# 읽을 수 없게 된 설정 파일을 사람이 고친 것은 하네스가 시킨 일이다 → 그 걸음의 범위 밖 변경으로 치지 않는다
+gws; gstart '설정을 고치는 사람'; GOODCFG=$(cat .step-harness/config.json); printf '{x' > .step-harness/config.json
+expect "(걸음 도중에 설정이 깨졌다 → 차단)" 2 "$(pre s1 p1 edit "$EDIT_IN")"
+printf '%s\n' "$GOODCFG" > .step-harness/config.json; setcfg 'c.note="fixed by the human"'   # 고친 결과가 커밋된 것과 다르다 → git 에는 변경으로 보인다
+gwork; out=$(node "$CLI" check); has "사람이 고친 설정 파일은 범위 밖 변경으로 치지 않는다" "$out" 'DONE: claimed'
+gws; gstart '설정을 바꾸는 경우'; setcfg 'c.note="changed mid-step"'; gwork; node "$CLI" check >/dev/null
+is "(대조) 읽을 수 없게 된 적이 없는 설정 파일의 변경은 그대로 범위 밖 변경이다" "$(st s.status)" handoff; has "사유에 그 파일" "$(st s.handoff.reason)" 'config.json'
+# 막 뜬 작업자의 상태가 running 이 아니어도(예: pending) 끝난 상태가 아니면 계속 기다린다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
+chook "$(rstopbg '[{"id":"a1","type":"subagent","status":"pending"}]')" >/dev/null; is "끝난 상태가 아닌 작업자는 살아 있는 것으로 본다" "$(st s.status):$(st '!!s.inFlight')" "running:true"
+
+# (8) 두 번째 점검에서 채운 것
+# 상태가 지워졌는가는 "진행 중인 상태가 있는가"로 본다: 끝난 흐름의 상태 파일(예전 버전이 작업 트리에 남긴 것)이 남아 있어도 마찬가지다
+gws; echo '{"v":3,"status":"done","seq":9,"history":[]}' > .step-harness/state.json; gstart '예전 상태 파일이 남은 프로젝트'
+[ -f .git/.step-harness/state.json ] && ok "(대조) 새 흐름의 상태는 git 폴더 아래에 있다" || bad "(대조) 새 흐름의 상태가 git 폴더 아래에 없다"
+rm -rf .git; git init -q .; out=$(hook "$(pre s1 p1 edit "$EDIT_IN")" 2>&1); has "끝난 흐름의 상태 파일이 남아 있어도, 진행 중이던 상태가 지워지면 막는다" "$out" 'state of a started flow is gone'
+# 포그라운드 위임의 실제 순서: 작업자의 종료(SubagentStop)가 먼저 오고, 그 다음에 도구의 결과가 온다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rsub p1 a1)" >/dev/null; is "포그라운드: 작업자의 종료만으로는 걸음이 끝나지 않는다" "$(st s.status):$(st s.action)" "running:step1"
+out=$(chook "$(rev PostToolUse p1 Agent "$AGI" ',"tool_response":{"status":"completed","agentId":"a1","content":[]}')"); has "포그라운드: 도구의 결과가 오면 끝난다" "$out" 'DONE: fixed'
+# 백그라운드 작업 완료 알림은 사람의 새 턴이 아니다: 그것으로는 실행 구간을 닫지 않고, 사람에게 넘긴 상태도 풀리지 않는다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rups p1 '<task-notification><task-id>other</task-id></task-notification>')" >/dev/null
+is "알림 프롬프트는 포그라운드 위임의 실행 구간을 닫지 않는다" "$(st '!!s.inFlight')" true
+out=$(chook "$(rev PostToolUse p1 Agent "$AGI" ',"tool_response":{"status":"completed","agentId":"a1","content":[]}')"); has "그래서 그 위임의 결과가 정상으로 기록된다" "$out" 'DONE: fixed'
+pws; chook "$(rups p1 '프로그램: 넘기기')" >/dev/null; node "$CLI" execute "$HPROG" >/dev/null; is "(프로그램이 사람에게 넘겼다)" "$(st s.status)" handoff
+out=$(chook "$(rups p2 '<task-notification><task-id>bg7</task-id><status>completed</status></task-notification>')")
+has "넘긴 뒤에 온 알림: 사람에게 물어야 한다는 것을 다시 알린다" "$out" 'PAUSED'; hasnt "사람이 주도한다고 하지 않는다" "$out" 'The user is in control'
+cexp "알림으로 시작된 턴에서도 수정은 차단" 2 "$(rev PreToolUse p2 Write '{"file_path":"lib/a.txt","content":"x"}')"
+out=$(chook "$(rups p3 '왜 실패했는지 알려줘')"); has "(대조) 사람의 프롬프트에서는 사람이 주도한다" "$out" 'The user is in control'; cexp "(대조) 그 턴에서는 수정 허용" 0 "$(rev PreToolUse p3 Write '{"file_path":"lib/a.txt","content":"x"}')"
+# 백그라운드 위임을 기다리는 중에 사람에게 넘어간 경우: 뒤늦게 온 작업자의 종료는 무시하고, retry 는 그 걸음을 다시 시킨다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
+for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Write '{"file_path":"lib/x.txt","content":"x"}')" >/dev/null 2>&1; done; is "기다리는 중에 메인이 막힌 호출만 반복 → handoff" "$(st s.status):$(st s.handoff.from)" "handoff:step1"
+chook "$(rsub p1 a1)" >/dev/null; is "넘어간 뒤에 온 작업자의 종료는 흐름을 움직이지 않는다" "$(st s.status):$(st s.trace.length)" "handoff:0"
+out=$(chook "$(rups p2 'retry')"); has "retry → 그 위임을 다시 지시" "$out" 'tool: run_subagent'; is "다시 그 걸음" "$(st s.status):$(st s.action)" "running:step1"
+# 저장소의 하위 폴더가 프로젝트일 때: 작업 트리의 .step-harness 가 지워져도 그 흐름은 이어진다 (상태는 git 폴더 아래 sub/<해시>)
+R="$(mktemp -d)"; mkdir -p "$R/sub/lib" "$R/sub/.step-harness" "$R/other"; W="$R/sub"; cd "$W"; echo '{"wait":{"prompt":4,"post":4,"stop":4}}' > .step-harness/config.json; echo a > lib/a.txt
+(cd "$R" && git init -q . && $GC add -A >/dev/null 2>&1 && $GC commit -qm init >/dev/null 2>&1)
+hook "$(ups s1 p1 '프로그램: 하위 폴더')" >/dev/null; node "$CLI" execute "$WPROG" >/dev/null
+[ -n "$(ls "$R/.git/.step-harness/sub" 2>/dev/null)" ] && ok "하위 폴더 프로젝트의 상태는 git 폴더 아래 sub/ 에 있다" || bad "하위 폴더 프로젝트의 상태 위치가 다르다"
+rm -rf "$W/.step-harness"; expect "하위 폴더 프로젝트: 폴더가 지워져도 범위 밖 수정 차단" 2 "$(pre s1 p1 edit "$EDIT_OUT")"
+has "하위 폴더 프로젝트: CLI 도 같은 흐름을 본다" "$(cd "$W" && node "$CLI" next)" 'make it pass'
 
 echo; echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

@@ -28,6 +28,19 @@ const has = (f) => argv.includes(f);
 const opt = (f, d) => { const i = argv.indexOf(f); return i >= 0 && argv[i + 1] != null ? argv[i + 1] : d; };
 const out = (s) => { if (s) { try { fs.writeSync(1, s + '\n'); } catch { /* 닫힌 파이프 */ } } };
 const root = L.findRoot(process.cwd());
+// 설정 파일을 읽을 수 없으면(문법 오류 등) 빈 설정으로 진행하지 않는다 — 게이트 · 완료 조건 · 쓰기 범위가 조용히 사라지기 때문이다.
+// 설정을 읽지 않는 명령(reset · status · 설치·진단)은 그대로 돈다. doctor 는 무엇이 틀렸는지 스스로 알려준다.
+if (cmd && !['reset', 'status', 'doctor', 'install', 'uninstall', 'probe', 'lint', '_judge'].includes(cmd)) {
+  if (L.stateLost(root)) {   // 흐름을 시작한 표식은 있는데 실행 상태가 지워졌다 → 새로 시작해서 덮지 않는다. 사람이 정리한다 (hook.cjs stateGone)
+    out('[step-harness] A flow was started in this project, but its harness state is gone. Nothing can proceed until the user clears this (typing "harness stop", or `harness.cjs reset`). Tell the user.');
+    process.exit(1);
+  }
+  try { L.config(root); } catch (e) {
+    if (!e || !e.configError) throw e;
+    out(`[step-harness] ${e.message}. Nothing can proceed until that file is fixed. Tell the user; do not try to fix harness files yourself.`);
+    process.exit(1);
+  }
+}
 
 // seq0 이후에 내려진 판정을 한 줄씩 보여준다 (again = 새 판정이 없을 때 마지막 판정을 다시 보여줄지)
 function report(seq0, again) {
@@ -183,6 +196,7 @@ switch (cmd) {
   case 'reset': {
     const { state } = L.load(root);
     if (state) L.saveState(root, { ...state, status: 'stopped' });
+    L.clearMark(root);   // 실행 상태가 지워져 막혀 있던 경우도 여기서 풀린다
     J.killJudge(root);
     out('[step-harness] 중지됨. 진행 중이던 흐름은 끝났다.');
     break;

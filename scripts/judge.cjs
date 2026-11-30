@@ -54,6 +54,7 @@ function runJudge(root, key) {
   const name = a.step ? String(a.step.name).replace(/[^\w.-]/g, '_') : a.id;   // 프로그램의 걸음이면 게이트 이름으로 (프로그램이 r.report 로 이 경로를 받는다)
   const rel = `${L.DIR}/reports/${name}.txt`;
   const file = path.join(root, rel);
+  L.ensureShared(root);   // 판정 출력은 작업 트리 안에 둔다 (모델이 읽는다). 지워졌으면 무시 목록과 함께 다시 만든다
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const fd = fs.openSync(file, 'w');
   const t0 = Date.now();
