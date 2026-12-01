@@ -43,7 +43,8 @@ function passedSinceLastChange(state, gate) {
   const t = state.trace || [];
   let lastChange = -1;
   t.forEach((e, i) => { if (CHANGES.has(e.op)) lastChange = i; });
-  return t.some((e, i) => i > lastChange && e.op === 'check' && e.name === gate && e.result && e.result.pass);
+  // 사람이 proceed 로 통과시킨 기록(proceeded)은 치지 않는다: 그것은 그 걸음을 넘어가도 된다는 결정이지, 완료 조건의 게이트가 통과했다는 사실이 아니다
+  return t.some((e, i) => i > lastChange && e.op === 'check' && e.name === gate && e.result && e.result.pass && !e.proceeded);
 }
 const planAgain = (flow, state, why) => F.handoff(flow, { ...state, action: 'program' }, why);   // 사람이 retry 하면 새 프로그램을 받는다
 
@@ -81,7 +82,7 @@ function go(root, flow, state) {
   try {
     const { ast, errors } = P.compile(fs.readFileSync(L.sp(root, 'program.ts'), 'utf8'), L.registry(root));
     if (errors.length) throw new Error(errors.join('; '));   // 실행 중에 등록부나 프로그램 파일이 바뀐 경우
-    nx = P.next(ast, state.trace || [], flow.max_steps);
+    nx = P.next(ast, state.trace || [], flow.max_steps + 1);   // 한도는 걸음에 들어갈 때(F.enter) 센다. 여기의 상한은 그 바로 다음 걸음까지만 구해 주는 뒷받침이다
   } catch (e) { return planAgain(flow, state, `프로그램을 이어서 실행할 수 없음: ${e.message}`); }
   if (nx.step) return enterStep(root, flow, state, nx.step);
   if (nx.end === 'handoff') return planAgain(flow, state, nx.message || '프로그램이 사람의 결정을 요청함');
@@ -95,7 +96,8 @@ function go(root, flow, state) {
 
 // 검증을 통과한 프로그램을 처음부터 시작한다 (락을 잡은 상태에서 호출)
 function begin(root, flow, state) {
-  return go(root, flow, { ...state, trace: [], doneChecked: [], stepN: 0, planned: true, rejects: 0, rejected: null, notDone: null });
+  // 걸음 수 한도(max_steps)는 받아들인 프로그램마다 새로 센다 (완료 조건을 못 넘겨 다시 낸 프로그램이 앞 프로그램이 쓰고 남은 몇 걸음만 받는 일이 없도록)
+  return go(root, flow, { ...state, trace: [], doneChecked: [], stepN: 0, steps: 0, planned: true, rejects: 0, rejected: null, notDone: null });
 }
 
 // 지금의 걸음이 끝났다 → 결과를 기록하고 다음 걸음으로. 반환: { state, outcome? } (outcome = 기록에 남길 판정이 엔진의 것과 다를 때)
@@ -120,7 +122,7 @@ function advance(root, flow, state, outcome, report, opts = {}) {
       const v = scope.end(root, state.seq, a.write_scope || [], state.scopeBase === state.seq, fixed);
       const where = (a.write_scope || []).join(', ');
       if (v && v.unknown) {
-        return { state: F.handoff(flow, state, `${st.label} 단계 뒤에 git 으로 변경을 확인할 수 없음 — 범위(${where}) 밖을 바꿨는지 알 수 없어 멈춤`), outcome: { pass: false, route: 'scope-unknown' } };
+        return { state: F.handoff(flow, state, `${st.label} 단계 뒤에 git 으로 변경을 확인할 수 없음 — 범위(${where}) 밖을 바꿨는지 알 수 없어 멈춤 (이 폴더에서 "git status" 가 되는지 확인할 것. 이 검사 없이 쓰려면 config.json 에 "scope_check": false)`), outcome: { pass: false, route: 'scope-unknown' } };
       }
       if (v && v.outside.length) {
         const list = v.outside.slice(0, 5).join(', ') + (v.outside.length > 5 ? ` 외 ${v.outside.length - 5}개` : '');
@@ -129,7 +131,7 @@ function advance(root, flow, state, outcome, report, opts = {}) {
     }
     result = { ok: !!outcome.pass };
   }
-  const trace = [...(state.trace || []), { key: st.key, op: st.op, name: st.name, result }];
+  const trace = [...(state.trace || []), { key: st.key, op: st.op, name: st.name, result, ...(opts.proceeded ? { proceeded: true } : {}) }];
   return { state: go(root, flow, { ...state, trace, doneChecked: [] }) };
 }
 
@@ -151,7 +153,7 @@ function answer(root, flow, state, kind) {
     if (next.status === 'running' && CHANGES.has(a.step.op) && scope.begin(root, next.seq)) next.scopeBase = next.seq;
     return next;
   }
-  return advance(root, flow, base, { pass: true }, null, { skipScope: true }).state;   // proceed: 그 걸음을 통과한 것으로 치고 계속
+  return advance(root, flow, base, { pass: true }, null, { skipScope: true, proceeded: true }).state;   // proceed: 그 걸음을 통과한 것으로 치고 계속
 }
 
 module.exports = { isProgramFlow, begin, advance, answer, skillLoaded };

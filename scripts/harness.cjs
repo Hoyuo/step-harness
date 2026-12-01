@@ -73,23 +73,50 @@ function show(trigger, seq0, wait) {
 function check() {
   const first = L.load(root);
   if (!first.flow || !first.state) return out('[step-harness] No flow is active.');
-  show('check', first.state.seq, Number(opt('--wait', first.flow.check_wait_sec || L.config(root).check_wait_sec)));
+  // 기다리는 시간: 프로그램 흐름은 설정(check_wait_sec)을 따른다. 액션을 파일로 준 흐름은 그 파일의 값이 먼저다
+  show('check', first.state.seq, waitSec(S.isProgramFlow(first.flow) ? L.config(root).check_wait_sec : (first.flow.check_wait_sec || L.config(root).check_wait_sec)));
 }
 
 // ───────── 계획(프로그램) 제출
-const lastPrompt = () => L.readJson(L.sp(root, 'last-prompt.json'), null) || {};
-const startPlan = () => { const p = lastPrompt(); return F.startProgram(root, { task: p.prompt || '', session: p.sid || null, promptId: p.pid || null, lazy: true }); };
+// 이 명령(plan · execute)을 부른 세션. 명령은 세션을 모른다 → hook 이 바로 이 호출(같은 하위 명령 · 같은 프로그램)을 통과시키기 직전에 남긴 기록을 쓴다.
+//   한 번 읽고 지운다 (남겨 두면, 그 뒤에 hook 없이 터미널에서 부른 같은 명령이 그 세션이 부른 것으로 보인다). 기록이 없으면 모른다(null).
+//   program = execute 가 읽은 프로그램 본문 (맨 처음 부를 때 한 번 넘긴다)
+let callerMemo;
+const caller = (program) => {
+  if (callerMemo === undefined) callerMemo = L.takeCaller(root, cmd, cmd === 'execute' ? program : '');
+  return callerMemo;
+};
+// 이 명령으로 시작하는 계획 단계는 이 명령을 부른 세션의 것이고, 과제(TASK)는 그 세션의 마지막 프롬프트다 (다른 세션의 문장은 이 세션의 과제가 아니다).
+//   부른 세션을 모르면(hook 없이 터미널에서 부름) 마지막 프롬프트의 세션으로 친다
+const startPlan = () => {
+  const who = caller();
+  const p = L.promptFor(root, who ? who.sid : null);
+  return F.startProgram(root, { task: p.prompt, session: who ? who.sid : p.sid || null, promptId: who ? who.pid || null : p.pid || null, lazy: true });
+};
+// 다른 세션이 시작만 해 둔 계획 단계인가 (받아들여진 프로그램이 없다). 그런 단계는 이 세션의 plan · execute 를 막지도, 받지도 않는다:
+//   접고 이 세션의 계획 단계로 새로 시작한다 (그 단계의 과제는 그 세션의 것이다). 프로그램을 먼저 낸 세션이 흐름의 주인이 된다.
+//   부른 세션을 모르면 전처럼 지금의 계획 단계에 낸다
+const notMine = (state) => { const who = caller(); return !!(who && state && state.mainSession && state.mainSession !== who.sid); };   // 부른 세션을 알고, 그 흐름이 다른 세션의 것이다
+const othersStage = (flow, state) => notMine(state) && L.unplanned(flow, state);
+// --wait 의 값: 0 이상의 수가 아니면 기본값 (NaN 으로 기다리면 기다리지 않고 헛돈다)
+const waitSec = (dflt) => { const n = Number(opt('--wait', dflt)); return Number.isFinite(n) && n >= 0 ? n : dflt; };
 // 계획 단계를 시작하고(진행 중인 흐름이 없으면) 계획 API 와 제출 방법을 보여준다
 function plan() {
+  caller();
   let cur = L.load(root);
-  if (!cur.state || !['running', 'handoff'].includes(cur.state.status)) {
+  const mineOrBusy = (c) => L.isLive(c.state) && !othersStage(c.flow, c.state);   // 진행 중인 흐름이 있다 (다른 세션이 시작만 해 둔 계획 단계는 치지 않는다)
+  if (!mineOrBusy(cur)) {
     L.withLock(root, () => {
       const now = L.load(root);
-      if (now.state && ['running', 'handoff'].includes(now.state.status)) { cur = now; return; }
+      if (mineOrBusy(now)) { cur = now; return; }
+      if (L.isLive(now.state)) L.log(root, { ev: 'fold', why: 'other-session-plan', from: now.state.mainSession || null });
       cur = startPlan();
     });
     if (cur.error) { out(`[step-harness] Could not start the plan step: ${cur.error}`); process.exit(1); }
   }
+  // 다른 세션의 흐름이 돌고 있다 (hook 을 지난 뒤 이 명령이 돌기 전에 그 세션의 프로그램이 받아들여진 경우): 그 흐름의 지시를 이 세션에 보여주지 않는다
+  //   (사람에게 넘어와 멈춰 있는 흐름은 누구의 세션에서든 사람이 답한다 → 그때는 그 안내를 그대로 보여준다)
+  if (cur.state.status === 'running' && notMine(cur.state)) { process.exitCode = 1; return out(`[step-harness] ${L.FOREIGN_NOTE}`); }
   out(L.renderNext(cur.flow, cur.state));
 }
 function search() {
@@ -116,12 +143,15 @@ function readProgram() {
 }
 function execute() {
   const code = readProgram();
+  caller(code);
   const { errors } = P.compile(code, L.registry(root));   // 순수 계산 — 락 밖에서
   let res = null;
   // 확인(다른 흐름인가 · 이미 받아들인 프로그램이 진행 중인가)과 시작을 한 락 안에서 한다 → 동시에 낸 두 프로그램이 둘 다 시작되는 일이 없다
   L.withLock(root, () => {
     let { flow, state } = L.load(root);
-    const active = !!(state && ['running', 'handoff'].includes(state.status));
+    let active = L.isLive(state);
+    const others = active && othersStage(flow, state);   // 다른 세션이 시작만 해 둔 계획 단계: 흐름이 없는 것으로 친다 (검증에 실패한 프로그램을 그 단계의 실패 횟수로 세지도 않는다)
+    if (others) active = false;
     if (active && (state.status !== 'running' || !S.isProgramFlow(flow))) { res = { kind: 'other' }; return; }
     if (active && L.kind(flow.actions[state.action]) !== 'program') { res = { kind: 'busy' }; return; }
     if (errors.length) {
@@ -135,6 +165,7 @@ function execute() {
     if (!active) {
       const started = startPlan();
       if (started.error) { res = { kind: 'error', error: started.error }; return; }
+      if (others) L.log(root, { ev: 'fold', why: 'other-session-submit', from: state.mainSession || null });
       ({ flow, state } = started);
     }
     for (const id of Object.keys(flow.actions)) if (id !== 'program') delete flow.actions[id];   // 앞선 프로그램의 걸음들
@@ -145,11 +176,12 @@ function execute() {
   });
   if (res.kind === 'started') {
     out('[step-harness] ACCEPTED — the program passed verification. The harness now takes you through it one step at a time.');
-    return show('cli', res.seq + 1, Number(opt('--wait', L.config(root).check_wait_sec)));
+    return show('cli', res.seq + 1, waitSec(L.config(root).check_wait_sec));
   }
   const { flow, state } = L.load(root);
   process.exitCode = 1;
   if (res.kind === 'error') return out(`[step-harness] REJECTED — ${res.error}`);
+  if ((res.kind === 'other' || res.kind === 'busy') && state.status === 'running' && notMine(state)) return out(`[step-harness] REJECTED — ${L.FOREIGN_NOTE}`);   // 다른 세션의 흐름: 그 지시를 이 세션에 보여주지 않는다
   if (res.kind === 'other') { out(`[step-harness] REJECTED — another flow is active (${flow && flow.flow}, ${state.status}). Do its NEXT_ACTION instead:`); return out(L.renderNext(flow, state)); }
   if (res.kind === 'busy') { out('[step-harness] REJECTED — a program has already been accepted and is in progress. Do its NEXT_ACTION:'); return out(L.renderNext(flow, state)); }
   if (res.active && state.status === 'handoff') return out(L.renderNext(flow, state));
@@ -204,7 +236,7 @@ switch (cmd) {
   case 'resume': {
     const { flow, state } = L.load(root);
     if (!state || state.status !== 'handoff') { out('handoff 상태가 아니다.'); process.exit(1); }
-    L.withLock(root, () => { const cur = L.load(root); L.saveState(root, S.answer(root, cur.flow, cur.state, has('--proceed') ? 'proceed' : 'retry')); });
+    L.withLock(root, () => { J.killJudge(root); const cur = L.load(root); L.saveState(root, S.answer(root, cur.flow, cur.state, has('--proceed') ? 'proceed' : 'retry')); });   // 넘어오기 전에 돌던 판정은 정리한다
     J.settle(root, { trigger: 'cli' });
     const cur = L.load(root);
     out(L.renderNext(cur.flow, cur.state));
