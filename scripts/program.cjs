@@ -16,6 +16,7 @@
 //            h.<메서드>(…) 호출 · 멤버 접근 · === !== && || ! · 문자열/템플릿/숫자/true/false/null · 배열/객체 리터럴
 // 그 외(대입, while, 함수 정의, 임의 호출, import …)는 파서가 받지 않는다.
 const path = require('path');
+const GLOB = require('./glob.cjs');
 
 const gateCmd = (g) => (typeof g === 'string' ? g : (g && typeof g.cmd === 'string' ? g.cmd : '')).trim();
 const MAX_RETRIES = 10;
@@ -80,6 +81,7 @@ function tokenize(src) {
       parts.push(s);
       T.push({ t: 'tpl', v: parts, ...at }); adv(j + 1 - i); continue;
     }
+    if (src.startsWith('??', i)) { T.push({ t: 'bad', v: '??', msg: '"??" is not supported (use ||)', ...at }); adv(2); continue; }
     const p = PUNCT.find((x) => src.startsWith(x, i));
     if (!p) { T.push({ t: 'bad', v: c, msg: `unsupported character "${c}"` + (HINT[c] ? ` (${HINT[c]})` : ''), ...at }); adv(1); continue; }
     if (p === '==' || p === '!=') { T.push({ t: 'bad', v: p, msg: `"${p}" is not supported (use ${p}=)`, ...at }); adv(p.length); continue; }
@@ -104,6 +106,7 @@ function parse(src) {
   const ident = () => {
     const tk = eat('id');
     if (FORBIDDEN.has(tk.v)) err(forbidden(tk.v), tk);
+    if (tk.v === 'undefined') err('"undefined" is not supported (an absent value is null: write r.route === null, or !r.route)', tk);
     if (KEYWORDS.has(tk.v)) err(`unexpected keyword "${tk.v}"`, tk);
     return tk;
   };
@@ -125,11 +128,13 @@ function parse(src) {
     opt('p', '(');   // (async (h) => {...}) 처럼 괄호로 감싸도 된다
     const wrapped = T[p - 1] && T[p - 1].v === '(' && p === 1;
     eat('id', 'async');
-    eat('p', '(');
-    const param = ident();
-    if (opt('p', ':')) skipType(')');   // (h: H) 같은 타입 표기는 받고 무시한다
-    eat('p', ')');
-    if (opt('p', ':')) skipType('=>');  // ): Promise<void> => 도 마찬가지
+    let param;
+    if (opt('p', '(')) {
+      param = ident();
+      if (opt('p', ':')) skipType(')');   // (h: H) 같은 타입 표기는 받고 무시한다
+      eat('p', ')');
+      if (opt('p', ':')) skipType('=>');  // ): Promise<void> => 도 마찬가지
+    } else param = ident();               // async h => { … } 처럼 괄호 없이 쓴 매개변수 하나도 받는다
     eat('p', '=>');
     const body = block();
     if (wrapped) eat('p', ')');
@@ -248,6 +253,7 @@ function parse(src) {
         if (BAD_PROPS.has(k.v)) err(`property "${k.v}" is not allowed`, k);
         if (seen.has(k.v)) err(`duplicate key "${k.v}"`, k);
         seen.add(k.v);
+        if (is('p', ',') || is('p', '}')) err(`shorthand property "${k.v}" is not supported (write ${k.v}: <value>)`, k);
         eat('p', ':');
         props.push([k.v, expr()]);
         if (!opt('p', ',')) break;
@@ -273,16 +279,26 @@ function parse(src) {
 // 쓰기 범위(glob) 하나가 받아들일 만한가. 문제가 있으면 이유(문자열), 없으면 null
 //   writable 목록이 있으면: 그 목록에 있는 것만 (관리자가 정한 범위)
 //   없으면: 첫 경로 조각이 와일드카드 없는 이름이어야 하고("src/**"), 숨김 경로(.git · .devin · .github …)는 안 된다
+//   {a,b} 는 풀어서 조각마다 같은 규칙을 적용한다 ("{lib,test}/**" = "lib/**" 와 "test/**"). 문법은 glob.cjs
+const expandBraces = GLOB.expandBraces;
 function scopeError(g, writable) {
-  if (typeof g === 'string' && g.split('/').some((seg) => seg.startsWith('-'))) return 'a path segment may not start with "-" (it would look like a command option)';
   if (typeof g !== 'string' || !g.trim()) return 'empty';
   if (/[<>]/.test(g)) return 'replace the placeholder with a real path';
-  if (path.isAbsolute(g) || g.includes('\\') || g.split('/').includes('..')) return 'only relative paths inside the project';
   if (g.toLowerCase().includes('.step-harness')) return 'harness files cannot be written';
+  const ex = GLOB.expand(g);
+  if (ex.error === 'many') return `{ } expands to more than ${GLOB.MAX_EXPANSIONS} patterns (list the patterns as separate entries)`;
+  if (ex.error) return 'nested or unbalanced { } is not supported (list each pattern as its own entry)';
+  const parts = ex.parts;
+  for (const part of parts) {
+    if (part.split('/').some((seg) => seg.startsWith('-'))) return 'a path segment may not start with "-" (it would look like a command option)';
+    if (path.isAbsolute(part) || part.includes('\\') || part.split('/').includes('..')) return 'only relative paths inside the project';
+  }
   if (Array.isArray(writable)) return writable.includes(g) ? null : `not in the writable list (${writable.join(', ')})`;
-  const first = g.replace(/^(?:\.\/)+/, '').split('/')[0];
-  if (!first || /[*?]/.test(first)) return 'too broad; start with a directory or file name (e.g. "src/**")';
-  if (first.startsWith('.')) return 'hidden paths (starting with ".") can be written only if config.json "writable" lists them';
+  for (const part of parts) {
+    const first = part.replace(/^(?:\.\/)+/, '').split('/')[0];
+    if (!first || /[*?]/.test(first)) return 'too broad; start with a directory or file name (e.g. "src/**")';
+    if (first.startsWith('.')) return 'hidden paths (starting with ".") can be written only if config.json "writable" lists them';
+  }
   return null;
 }
 
@@ -344,6 +360,72 @@ function verify(ast, reg = {}) {
   }
   let scopes = [new Set([h])];
   let iterations = 1;
+  // 값의 모양을 아는 이름: h.check 의 결과 · h.work/skill/agent 의 결과 · 반복 횟수. 없는 필드(r.passed 같은 오타)는 실행 중에 조용히 undefined 가 되어
+  //   엉뚱한 길로 가고, 값의 필드(r.pass.x)는 실행 중에 예외가 된다 → 검증에서 거부한다
+  const kinds = new Map();
+  const FIELDS = { verdict: ['pass', 'route', 'report', 'exit'], result: ['ok'] };
+  const WHAT = { verdict: 'a check result', result: 'a step result' };
+  // 식의 값이 무엇인가: 'verdict'(h.check 의 결과) · 'result'(그 밖의 걸음의 결과) · 'prim'(글자 · 수 · 참거짓 · null) · 'number'(반복 변수)
+  //   · { obj: Map<이름, 종류> }(객체 리터럴) · { arr: true }(배열 리터럴)
+  //   · { maybe: 종류 }("x && T" 의 결과: 거짓인 값이거나 T 다 — 참으로 확인된 자리에서만 T 로 읽을 수 있다)
+  //   · 'mixed'(&& · || 의 결과가 어느 쪽인지 정해지지 않음) · null(알 수 없음 — 이미 다른 오류가 있다)
+  //   실행기는 객체가 아닌 값의 속성을 읽으면 멈추고, 없는 속성은 조용히 undefined 를 준다 → 둘 다 여기서 미리 거부한다
+  const truthy = (k) => k === 'verdict' || k === 'result' || (!!k && typeof k === 'object' && !k.maybe);
+  const plain = (k) => k === 'prim' || k === 'number';
+  // 지금 읽는 자리에서 참으로 확인된 이름들: `b && …` 의 오른쪽에서는 b 가, `if (b && c) { … }` 안에서는 b 와 c 가 참이다
+  const known = [];
+  //   이름뿐 아니라 경로(o.x)도 그렇다: 값은 바뀌지 않으므로 같은 경로는 언제나 같은 값이다
+  const pathOf = (n) => { if (!n) return null; if (n.type === 'Id') return n.name; if (n.type !== 'Member') return null; const o = pathOf(n.obj); return o ? `${o}.${n.prop}` : null; };
+  const conjuncts = (n) => { if (!n) return []; const p = pathOf(n); return p ? [p] : n.type === 'Bin' && n.op === '&&' ? [...conjuncts(n.l), ...conjuncts(n.r)] : []; };
+  const isKnown = (n) => { const p = pathOf(n); return !!p && known.some((set) => set.includes(p)); };
+  const knowing = (names, fn) => { known.push(names); try { return fn(); } finally { known.pop(); } };
+  function kindOf(n) {
+    if (!n) return null;
+    switch (n.type) {
+      case 'Await': return kindOf(n.arg);
+      case 'Call': { const m = hcall(n); return m === 'check' ? 'verdict' : (m === 'work' || m === 'skill' || m === 'agent') ? 'result' : null; }
+      case 'Id': { const k = kinds.get(n.name) || null; return k && k.maybe && isKnown(n) ? k.maybe : k; }
+      case 'Lit': case 'Tpl': case 'Not': return 'prim';
+      case 'Arr': return { arr: true };
+      case 'Obj': return { obj: new Map(n.props.map(([k, x]) => [k, kindOf(x)])) };
+      case 'Bin': {
+        if (n.op !== '&&' && n.op !== '||') return 'prim';
+        const l = kindOf(n.l);
+        const r = n.op === '&&' ? knowing(conjuncts(n.l), () => kindOf(n.r)) : kindOf(n.r);
+        if (!l || !r) return null;
+        if (n.l.type === 'Lit') return (n.op === '&&') === !!n.l.v ? r : l;   // 왼쪽이 리터럴: 참이면 && 는 오른쪽 · || 는 왼쪽, 거짓이면 그 반대
+        if (truthy(l)) return n.op === '||' ? l : r;   // 결과 객체는 언제나 참이다
+        if (n.op === '&&' && (plain(l) || l.maybe)) {   // 왼쪽이 거짓일 수 있다 → 거짓인 값이거나 오른쪽
+          if (plain(r)) return 'prim';
+          return r === 'mixed' ? 'mixed' : { maybe: r.maybe || r };
+        }
+        return plain(l) && plain(r) ? 'prim' : 'mixed';
+      }
+      case 'Member': {
+        const k = kindOf(n.obj);
+        let v = null;
+        if (FIELDS[k]) v = FIELDS[k].includes(n.prop) ? 'prim' : null;
+        else if (k && k.obj) v = k.obj.has(n.prop) ? k.obj.get(n.prop) : null;
+        else if (k && k.arr) v = n.prop === 'length' ? 'prim' : null;
+        return v && v.maybe && isKnown(n) ? v.maybe : v;
+      }
+      default: return null;
+    }
+  }
+  const show = (n) => (n.type === 'Id' ? n.name : n.type === 'Member' ? `${show(n.obj)}.${n.prop}` : n.type === 'Await' ? show(n.arg) : n.type === 'Call' && hcall(n) ? `h.${hcall(n)}(…)` : 'this value');
+  function memberRules(n) {
+    const o = n.obj;
+    const k = kindOf(o);
+    const what = show(o);
+    if (k === 'number') E.push(`${at(n)}"${what}" is a number (the retry counter); it has no property "${n.prop}"`);
+    else if (FIELDS[k]) {
+      if (!FIELDS[k].includes(n.prop)) E.push(`${at(n)}"${what}.${n.prop}" does not exist: ${WHAT[k]} has only ${FIELDS[k].join(', ')}`);
+    } else if (k === 'prim') E.push(`${at(n)}"${what}" is a plain value; it has no property "${n.prop}"`);
+    else if (k && k.maybe) E.push(`${at(n)}"${what}" may be a plain value here (it is the result of "x && …"); read its fields only where it is known to be set: "${what} && ${what}.${n.prop}" or inside "if (${what}) { … }"`);
+    else if (k === 'mixed') E.push(`${at(n)}cannot tell what "${what}" is (the result of && / || can be either side); keep each result in its own const and read its fields from that`);
+    else if (k && k.obj) { if (!k.obj.has(n.prop)) E.push(`${at(n)}"${what}" has no property "${n.prop}" (it has: ${[...k.obj.keys()].join(', ') || 'nothing'})`); }
+    else if (k && k.arr) { if (n.prop !== 'length') E.push(`${at(n)}"${what}" is an array; only .length can be read`); }
+  }
   const scopeOf = () => scopes[scopes.length - 1];
   function walkExpr(n, vars, ctx) {
     if (!n) return;
@@ -356,11 +438,12 @@ function verify(ast, reg = {}) {
         return;
       case 'Member':
         if (n.obj.type === 'Id' && n.obj.name === h) return E.push(`${at(n)}h.${n.prop} must be called`);
+        memberRules(n);
         return walkExpr(n.obj, vars);
       case 'Call': return callRules(n, ctx);
       case 'Await': return walkExpr(n.arg, vars, ctx);
       case 'Not': return walkExpr(n.arg, vars);
-      case 'Bin': walkExpr(n.l, vars); walkExpr(n.r, vars); return;
+      case 'Bin': walkExpr(n.l, vars); if (n.op === '&&') knowing(conjuncts(n.l), () => walkExpr(n.r, vars)); else walkExpr(n.r, vars); return;
       case 'Arr': n.items.forEach((x) => walkExpr(x, vars)); return;
       case 'Obj': n.props.forEach(([, x]) => walkExpr(x, vars)); return;
       default: E.push(`${at(n)}unsupported expression`);
@@ -386,10 +469,11 @@ function verify(ast, reg = {}) {
         else if (scopes.some((x) => x.has(s.name))) E.push(`${at(s)}"${s.name}" is already defined`);
         walkExpr(s.init, scopeOf());
         scopeOf().add(s.name);
+        kinds.set(s.name, kindOf(s.init));
         return false;
       case 'If': {
         walkExpr(s.test, scopeOf());
-        const a = walkBlock(s.then, inLoop);
+        const a = knowing(conjuncts(s.test), () => walkBlock(s.then, inLoop));   // 조건이 참인 쪽에서는 그 이름들이 참이다
         const b = s.els ? walkBlock(s.els, inLoop) : false;
         return a && b;
       }
@@ -404,6 +488,7 @@ function verify(ast, reg = {}) {
         iterations *= n;
         if (iterations > MAX_ITERATIONS && outer <= MAX_ITERATIONS) E.push(`${at(s)}nested h.retries loops multiply to more than ${MAX_ITERATIONS} iterations`);
         scopes.push(new Set([s.name]));
+        kinds.set(s.name, 'number');
         walkBlock(s.body, true);
         scopes.pop();
         iterations = outer;
@@ -581,4 +666,4 @@ function compile(code, reg) {
   try { return { ast, errors: verify(ast, reg) }; } catch (e) { return deep(e); }
 }
 
-module.exports = { tokenize, parse, verify, declaration, example, run, next, compile, scopeError, MAX_RETRIES, MAX_ITERATIONS, MAX_OPS };
+module.exports = { tokenize, parse, verify, declaration, example, run, next, compile, scopeError, expandBraces, MAX_RETRIES, MAX_ITERATIONS, MAX_OPS };

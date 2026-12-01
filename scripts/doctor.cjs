@@ -88,6 +88,23 @@ function doctor(root, { has, out }) {
   out(`계획 먼저(plan): ${cfg.plan === 'always' ? '켜짐 — 이 프로젝트에서는 무엇이든 바꾸려면 먼저 프로그램(계획)을 내야 한다. 읽고 답하는 것은 자유' : `꺼짐("${cfg.plan}") — 규칙에 맞는 프롬프트(예: "프로그램: …")에서만 계획을 요구한다`}`);
   out(`프로그램에서 쓸 수 있는 것: h.work(항상) · 게이트 ${n(reg.gates)}개 · 스킬 ${n(reg.skills)}개 · 서브에이전트 ${n(reg.agents)}개 (config.json 에 등록한 것만)`);
   out(`  완료 조건(done_when): ${doneWhen.length ? doneWhen.join(', ') + ' — h.done() 뒤에 하네스가 직접 돌린다' : '없음 → 규칙의 program.done_when 이 없으면 프로그램의 h.done() 을 그대로 받아들인다'}`);
+  if (cfg.limits != null) {
+    const PL = require('./flow.cjs').PROGRAM_LIMITS;
+    const lim = cfg.limits && typeof cfg.limits === 'object' && !Array.isArray(cfg.limits) ? cfg.limits : null;
+    out(`  한도(limits): ${JSON.stringify(cfg.limits)} — 적지 않은 것은 기본값 (${Object.entries(PL).map(([k, v]) => `${k}=${v}`).join(' · ')})`);
+    if (!lim) out('  ⚠ limits 는 { "이름": 양의 정수 } 모양이어야 한다 → 지금은 전부 기본값으로 돈다');
+    for (const [k, v] of Object.entries(lim || {})) {
+      if (!Object.prototype.hasOwnProperty.call(PL, k)) out(`  ⚠ limits.${k}: 모르는 이름 → 무시된다`);
+      else if (!(Number.isInteger(v) && v > 0)) out(`  ⚠ limits.${k}: 양의 정수가 아니다(${JSON.stringify(v)}) → 기본값 ${PL[k]} 로 돈다`);
+    }
+  }
+  {   // 기다리는 시간: 0 이상의 수가 아니면 기본값으로 돈다
+    const raw = L.readStrict(L.sp(root, 'config.json')) || {};
+    const bad = (v) => v != null && !(typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    if (bad(raw.check_wait_sec)) out(`  ⚠ check_wait_sec: 0 이상의 수가 아니다(${JSON.stringify(raw.check_wait_sec)}) → 기본값 ${L.DEFAULT_CFG.check_wait_sec} 로 돈다`);
+    for (const [k, d] of Object.entries(L.DEFAULT_CFG.wait)) if (raw.wait && typeof raw.wait === 'object' && bad(raw.wait[k])) out(`  ⚠ wait.${k}: 0 이상의 수가 아니다(${JSON.stringify(raw.wait[k])}) → 기본값 ${d} 로 돈다`);
+    if (raw.wait != null && (typeof raw.wait !== 'object' || Array.isArray(raw.wait))) out('  ⚠ wait 는 { "prompt": 초, "post": 초, "stop": 초 } 모양이어야 한다 → 기본값으로 돈다');
+  }
   const noCmd = Object.entries(reg.gates).filter(([, g]) => !L.gateCmd(g)).map(([k]) => k);
   if (noCmd.length) out(`  ⚠ 명령(cmd)이 없는 게이트: ${noCmd.join(', ')}`);
   const badDone = doneWhen.filter((g) => !Object.prototype.hasOwnProperty.call(reg.gates, g));

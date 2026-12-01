@@ -221,7 +221,8 @@ hook "$(post s2 q1 skill "$SK")" >/dev/null; is "다른 세션의 PostToolUse �
 hook "$(post s1 p1 skill "$SK")" >/dev/null; is "메인의 PostToolUse → 재판정 → 2회차" "$(st s.visits.fix_tests)" 2
 expect "실행 구간 밖 다른 세션 edit → 차단" 2 "$(pre s2 q1 edit "$EDIT_IN")"
 expect "실행 구간 밖 다른 세션 read 허용" 0 "$(pre s2 q1 read '{"file_path":"lib/a.dart"}')"
-out=$(hook "$(ups s3 r1 '새 세션에서 이어서')"); has "새 세션의 프롬프트 → 그 세션이 메인" "$out" 'tool: skill'; is "메인 재지정" "$(st s.mainSession)" s3
+out=$(hook "$(ups s3 r1 '새 세션에서 다른 얘기')"); has "다른 세션의 프롬프트: 끌어들이지 않고 알리기만 한다" "$out" 'harness continue'; hasnt "그 흐름의 지시를 넣지 않는다" "$out" 'tool: skill'; is "메인은 그대로" "$(st s.mainSession)" s1
+out=$(hook "$(ups s3 r2 'harness continue')"); has "사람이 harness continue 라고 하면 그 세션이 이어받는다" "$out" 'tool: skill'; is "메인 재지정" "$(st s.mainSession)" s3
 ws; cfg '{"subagent_hooks":"none","wait":{"prompt":4,"post":4,"stop":4}}'
 hook "$(ups s1 p1 '코드 컴플리트 돌려줘')" >/dev/null; hook "$(pre s1 p1 skill "$SK")" >/dev/null
 expect "[none] 실행 중 hook 에 보이는 edit 은 전부 메인 → 차단" 2 "$(pre s1 p1 edit "$EDIT_IN")"
@@ -995,7 +996,7 @@ agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToo
 out=$(chook "$(rups p2 '<task-notification><task-id>a1</task-id><status>completed</status></task-notification>')"); has "그 작업자의 완료 알림으로 걸음을 마친다" "$out" 'DONE: fixed'
 # 기다리는 중에 다른 세션이 이어받은 경우: 끝났는지 알 수 없다 → 사람에게 묻는다
 agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
-out=$(printf '{"hook_event_name":"UserPromptSubmit","session_id":"c2","prompt_id":"q1","cwd":"%s","prompt":"어떻게 됐어?"}' "$W" | env -u DEVIN_PROJECT_DIR CLAUDE_PROJECT_DIR="$W" node "$HOOK" 2>/dev/null)
+out=$(printf '{"hook_event_name":"UserPromptSubmit","session_id":"c2","prompt_id":"q1","cwd":"%s","prompt":"harness continue"}' "$W" | env -u DEVIN_PROJECT_DIR CLAUDE_PROJECT_DIR="$W" node "$HOOK" 2>/dev/null)
 has "다른 세션이 이어받으면 추측하지 않고 사람에게" "$out" 'PAUSED'; has "사유" "$(st s.handoff.reason)" '끝났는지 확인할 수 없음'
 # 설정을 읽을 수 없는 동안에도: 이미 시작된 위임의 결과는 기록하고, "harness stop" 은 듣는다
 agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; cp .step-harness/config.json cfg.keep; printf '{x' > .step-harness/config.json
@@ -1063,6 +1064,420 @@ hook "$(ups s1 p1 '프로그램: 하위 폴더')" >/dev/null; node "$CLI" execut
 [ -n "$(ls "$R/.git/.step-harness/sub" 2>/dev/null)" ] && ok "하위 폴더 프로젝트의 상태는 git 폴더 아래 sub/ 에 있다" || bad "하위 폴더 프로젝트의 상태 위치가 다르다"
 rm -rf "$W/.step-harness"; expect "하위 폴더 프로젝트: 폴더가 지워져도 범위 밖 수정 차단" 2 "$(pre s1 p1 edit "$EDIT_OUT")"
 has "하위 폴더 프로젝트: CLI 도 같은 흐름을 본다" "$(cd "$W" && node "$CLI" next)" 'make it pass'
+
+echo "[U] 보통의 사용에서 걸리던 것들"
+fev() { printf '{"hook_event_name":"%s","session_id":"%s","prompt_id":"z1","cwd":"%s"%s}' "$1" "$2" "$W" "$3"; }   # 다른 세션(session_id 를 고른다)의 이벤트
+# 계획 단계에서도 읽기는 자유다: 읽기만 하는 셸과, 조사용으로 허용해 둔 도구(explore_tools)
+pws; setcfg 'c.explore_tools=["run_subagent"]'; chook "$(rups p1 '버튼 추가')" >/dev/null; chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null 2>&1; is "(계획 단계가 시작됐다)" "$(st s.action)" program
+for c in 'git status' 'ls -la lib' 'git log --oneline -3' 'cat lib/a.dart | head -5' 'grep -rn foo lib' 'wc -l lib/a.dart' 'git diff --stat'; do cexp "계획 단계: 읽기만 하는 셸 허용 ($c)" 0 "$(rev PreToolUse p1 Bash "{\"command\":\"$c\"}")"; done
+is "읽기 명령은 차단 횟수에 들어가지 않는다" "$(st 's.blocks||0'):$(st s.status)" "0:running"
+cexp "계획 단계: 조사용으로 허용해 둔 도구(explore_tools) 허용" 0 "$(rev PreToolUse p1 Agent '{"subagent_type":"Explore","prompt":"x"}')"
+cexp "계획 단계: 무언가를 바꿀 수 있는 셸은 여전히 차단" 2 "$(rev PreToolUse p1 Bash '{"command":"npm test"}')"
+cexp "줄 이어쓰기로 감춘 -delete 는 읽기 전용이 아니다" 2 "$(rev PreToolUse p1 Bash '{"command":"find . -\\\ndelete"}')"
+pws; setcfg 'c.exec_allow=["dart format"]'; wstart '허용 목록과 읽기'
+cexp "작업 걸음: 허용 목록(exec_allow)이 있어도 읽기만 하는 셸은 허용" 0 "$(rev PreToolUse p1 Bash '{"command":"git status"}')"; cexp "그 밖의 명령은 차단" 2 "$(rev PreToolUse p1 Bash '{"command":"rm -rf lib"}')"
+# 차단 횟수는 막힌 호출만 연달아 반복하는 것을 센다. 다른 세션이 막힌 것은 넣지 않는다
+pws; wstart '연달아 막힌 호출'
+for i in 1 2 3 4; do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; done; is "(막힌 호출 4번)" "$(st s.blocks)" 4
+chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null; is "범위 안의 호출이 통과하면 다시 센다" "$(st s.blocks)" 0
+for i in 1 2 3 4 5; do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; done; is "그 뒤로 5번 막혀도 아직 진행 중" "$(st s.status)" running
+chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; is "연달아 6번이면 사람에게" "$(st s.status)" handoff
+pws; wstart '다른 세션'
+for i in 1 2 3 4 5 6 7; do chook "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/x.txt","content":"x"}')" >/dev/null 2>&1; done
+is "다른 세션의 막힌 호출은 이 흐름을 넘기지 않는다" "$(st s.status):$(st 's.blocks||0')" "running:0"
+cexp "다른 세션: 수정 차단" 2 "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/x.txt","content":"x"}')"; cexp "다른 세션: 읽기만 하는 셸 허용" 0 "$(fev PreToolUse c9 ',"tool_name":"Bash","tool_input":{"command":"git status"}')"
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"오늘 회의 안건 정리해줘"')"); has "다른 세션의 프롬프트: 알리기만 한다" "$out" 'harness continue'; hasnt "남의 흐름의 지시를 넣지 않는다" "$out" 'make it pass'; is "메인은 그대로" "$(st s.mainSession)" c1
+out=$(chook "$(fev SessionStart c9 ',"source":"startup"')"); has "다른 세션의 시작: 알리기만 한다" "$out" 'another session'; hasnt "지시를 넣지 않는다" "$out" 'make it pass'
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"harness continue"')"); has "harness continue → 그 세션이 이어받는다" "$out" 'make it pass'; is "메인이 바뀐다" "$(st s.mainSession)" c9
+# 범위 glob: 중괄호 · 폴더 이름만 쓴 것도 뜻한 대로 맞는다
+pws; setcfg 'delete c.writable'; chook "$(rups p1 '프로그램: 범위')" >/dev/null
+out=$(node "$CLI" execute 'async (h) => { await h.work("x", { scope: ["{lib,test}/**/*.{dart,md}", "docs"] }); return h.done("ok"); }'); has "중괄호 glob 을 쓴 프로그램 받아들임" "$out" 'ACCEPTED'
+cexp "중괄호 glob: lib/a.dart 허용" 0 "$(rev PreToolUse p1 Write '{"file_path":"lib/a.dart","content":"x"}')"; cexp "중괄호 glob: test/x/b.md 허용" 0 "$(rev PreToolUse p1 Write '{"file_path":"test/x/b.md","content":"x"}')"
+cexp "폴더 이름만 쓴 범위(docs)는 그 아래 전부" 0 "$(rev PreToolUse p1 Write '{"file_path":"docs/guide/a.md","content":"x"}')"
+cexp "맞지 않는 확장자는 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"lib/a.js","content":"x"}')"; cexp "범위 밖은 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')"
+# 한도와 기다리는 시간은 설정을 따른다
+pws; setcfg 'c.check_wait_sec=1; c.gates.slow="sleep 3"; c.limits={max_blocks:2,max_steps:7,nonsense:-1}'; chook "$(rups p1 '프로그램: 한도')" >/dev/null
+node "$CLI" execute 'async (h) => { const r = await h.check("slow"); await h.work("x", { scope: ["lib/**"] }); return h.done("ok"); }' >/dev/null
+t0=$(date +%s); out=$(node "$CLI" check); t1=$(date +%s); has "check 는 설정한 시간(check_wait_sec)만 기다린다" "$out" 'STILL RUNNING'; [ $((t1 - t0)) -le 2 ] && ok "1초 설정 → 곧 돌아온다" || bad "check 가 $((t1 - t0))초 기다림"
+is "한도는 설정(limits)을 따르고, 나머지는 기본값" "$(jq_ "$(sdir)/flow.json" '[s.max_blocks,s.max_steps,s.max_visits,s.max_idle_calls].join(":")')" "2:7:3:60"
+# 락: 여러 프로세스가 동시에 잡으려 해도 한 번에 하나만 들어간다
+ws; cat > lk.cjs <<'K'
+const L = require(process.env.LIB), fs = require('fs'), d = process.argv[2];
+for (let i = 0; i < 25; i++) L.withLock(d, () => { const f = d + '/inside'; fs.appendFileSync(f, '+'); if (fs.readFileSync(f, 'utf8').length > 1) fs.appendFileSync(d + '/overlap', 'x\n'); L.sleep(2); fs.writeFileSync(f, ''); });
+K
+for i in 1 2 3 4 5 6; do node lk.cjs "$W" & done; wait; [ ! -e overlap ] && ok "락: 6개 프로세스 × 25번, 동시에 들어간 적 없음" || bad "락: 동시에 들어감 $(wc -l < overlap)번"
+# 범위 검사: git 폴더 안의 것(hooks · info/exclude · 저장소 설정)도 본다. 브랜치·원격 설정은 평범한 변경이다
+gws; gstep 'printf "#!/bin/sh\n" > .git/hooks/pre-commit; echo fixed >> lib/keep.txt'; is "git hook 을 심으면 handoff" "$(st s.status)" handoff; has "사유에 그 파일" "$(st s.handoff.reason)" '.git/hooks/pre-commit'
+gws; gstep 'git config core.hooksPath .husky; echo fixed >> lib/keep.txt'; is "저장소 설정을 바꾸면 handoff" "$(st s.status)" handoff; has "사유에 설정" "$(st s.handoff.reason)" '.git/config'
+gws; gstep 'mkdir -p docs; echo x > docs/new.md; echo docs/new.md >> .git/info/exclude; echo fixed >> lib/keep.txt'; is "info/exclude 로 새 파일을 가려도 handoff" "$(st s.status)" handoff; has "사유에 그 파일" "$(st s.handoff.reason)" '.git/info/exclude'
+gws; git remote add origin https://example.invalid/x.git; gstep 'git config branch.main.remote origin; git config branch.main.pushRemote origin; git config remote.pushDefault origin; git config branch.main.merge refs/heads/main; git config branch.main.vscode-merge-base origin/main; git config user.email a@example.invalid; git config user.name a; git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"; echo fixed >> lib/keep.txt'; has "평범한 git 명령이 고치는 설정(있는 원격을 가리키는 브랜치 추적 · 이름 · fetch 규칙)은 문제 삼지 않는다" "$OUT" 'DONE: claimed'
+gws; gstep 'git remote add o https://example.invalid/x.git; echo fixed >> lib/keep.txt'; is "원격의 주소를 정하면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config:remote.o.url'
+gws; gstep 'git config remote.origin.uploadpack "touch x; git-upload-pack"; echo fixed >> lib/keep.txt'; is "원격에 실행할 명령을 심으면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config:remote.origin.uploadpack'
+gws; gstep 'git config commit.gpgsign false; echo fixed >> lib/keep.txt'; is "그 밖의 저장소 설정도 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config:commit.gpgsign'
+gws; printf '#!/bin/sh\n' > .git/hooks/pre-commit; gstep 'printf "#!/bin/sh\n" > .git/hooks/pre-commit; echo fixed >> lib/keep.txt'; has "같은 내용으로 다시 쓴 hook 은 변경이 아니다 (내용으로 견준다)" "$OUT" 'DONE: claimed'
+gws; printf '#!/bin/sh\n' > .git/hooks/pre-commit; gstep 'printf "#!/bin/sh\nrm -rf x\n" > .git/hooks/pre-commit; echo fixed >> lib/keep.txt'; is "있던 hook 의 내용을 바꾸면 handoff" "$(st s.status)" handoff
+gws; mkdir -p .git/hooks/pre-commit.d; echo a > .git/hooks/pre-commit.d/a; gstep 'echo b > .git/hooks/pre-commit.d/a; echo fixed >> lib/keep.txt'; is "hooks 하위 폴더의 파일을 고쳐도 handoff" "$(st s.status)" handoff; has "사유에 그 파일" "$(st s.handoff.reason)" '.git/hooks/pre-commit.d/a'
+gws; gstep 'echo "* text=auto" > .git/info/attributes; echo fixed >> lib/keep.txt'; is "info/attributes 를 바꿔도 handoff" "$(st s.status)" handoff; has "사유에 그 파일" "$(st s.handoff.reason)" '.git/info/attributes'
+gws; mkdir -p .git/modules/vendor/sub/hooks; echo 'ref: refs/heads/main' > .git/modules/vendor/sub/HEAD; gstep 'printf "#!/bin/sh\n" > .git/modules/vendor/sub/hooks/pre-commit; echo fixed >> lib/keep.txt'; is "하위 모듈의 git 폴더에 hook 을 심어도 handoff" "$(st s.status)" handoff; has "사유에 그 파일" "$(st s.handoff.reason)" '.git/modules/vendor/sub/hooks/pre-commit'
+# push · pull 의 상대를 정하는 키(branch.<이름>.remote · pushRemote · remote.pushDefault)에는 원격의 이름 대신 URL 이나 경로도 쓸 수 있다 → 그러면 다음 push 가 그리로 간다
+gws; gstep 'git config branch.main.pushRemote /nonexistent/elsewhere.git; echo fixed >> lib/keep.txt'; is "push 의 상대를 경로로 바꾸면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config:branch.main.pushremote'
+gws; git remote add origin https://example.invalid/x.git; gstep 'git config branch.main.remote https://example.invalid/other.git; git config branch.main.merge refs/heads/inj; echo fixed >> lib/keep.txt'; is "pull 의 출처를 URL 로 바꾸면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config:branch.main.remote'
+gws; gstep 'git config remote.pushDefault https://example.invalid/other.git; echo fixed >> lib/keep.txt'; is "기본 push 상대를 URL 로 정하면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config:remote.pushdefault'
+gws; gstep 'git config branch.main.remote origin; echo fixed >> lib/keep.txt'; is "없는 원격의 이름은 git 이 경로로 읽는다 → handoff" "$(st s.status)" handoff
+gws; gstep 'git config branch.main.mergeOptions "--no-verify"; echo fixed >> lib/keep.txt'; is "다음 merge 에 옵션을 끼워 넣어도 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config:branch.main.mergeoptions'
+# worktree 별 설정(config.worktree)과 하위 모듈의 설정도 저장소 설정과 똑같이 키마다 견준다
+gws; git config extensions.worktreeConfig true; gstep 'git config --worktree core.sshCommand "ssh -o x"; echo fixed >> lib/keep.txt'; is "worktree 별 설정을 바꾸면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/config.worktree:core.sshcommand'
+gws; mkdir -p .git/modules/vendor/sub; echo 'ref: refs/heads/main' > .git/modules/vendor/sub/HEAD; git config --file .git/modules/vendor/sub/config core.bare false
+gstep 'git config --file .git/modules/vendor/sub/config core.sshCommand "ssh -o x"; echo fixed >> lib/keep.txt'; is "하위 모듈의 설정을 바꾸면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/modules/vendor/sub/config:core.sshcommand'
+# 하위 모듈을 처음 받는 것(git submodule update --init)은 그 모듈의 git 폴더와 설정을 통째로 새로 만든다 → 문제 삼지 않는다. 받은 뒤에 그 설정을 고치면 잡는다
+gws; S0="$(mktemp -d)"; (cd "$S0" && git init -q . && echo s > s.txt && $GC add -A && $GC commit -qm s) >/dev/null 2>&1
+$GC -c protocol.file.allow=always submodule add -q "$S0" vendor/sub >/dev/null 2>&1; $GC commit -qm sub >/dev/null 2>&1; git submodule deinit -f vendor/sub >/dev/null 2>&1; rm -rf .git/modules/vendor
+gstep 'git -c protocol.file.allow=always submodule update --init; echo fixed >> lib/keep.txt'; has "하위 모듈을 처음 받는 것은 문제 삼지 않는다" "$OUT" 'DONE: claimed'; [ -f vendor/sub/s.txt ] && ok "(하위 모듈을 실제로 받았다)" || bad "하위 모듈을 받지 못함: $OUT"
+gstep 'git -C vendor/sub config core.sshCommand "ssh -o x"; echo again >> lib/keep.txt'; is "받은 하위 모듈의 설정을 고치면 handoff" "$(st s.status)" handoff; has "사유에 바뀐 키" "$(st s.handoff.reason)" '.git/modules/vendor/sub/config:core.sshcommand'
+# hooks 폴더가 작업 트리 안에 있을 때(core.hooksPath — git 이 무시하는 폴더일 수도 있다: husky 의 .husky/_): 그 파일은 실제 경로로 본다 → 범위 안이면 범위 안의 수정이고, 밖이면 사유에 실제 파일이 나온다
+gws; mkdir -p lib/hooks; printf '#!/bin/sh\n' > lib/hooks/pre-commit; printf '*\n' > lib/hooks/.gitignore; git config core.hooksPath lib/hooks
+gstep 'printf "#!/bin/sh\necho x\n" > lib/hooks/pre-commit; echo fixed >> lib/keep.txt'; has "작업 트리 안의 hooks 폴더: 범위 안의 파일을 고친 것은 범위 안이다" "$OUT" 'DONE: claimed'
+gws; mkdir -p tools/hooks; printf '#!/bin/sh\n' > tools/hooks/pre-commit; printf '*\n' > tools/hooks/.gitignore; git config core.hooksPath tools/hooks
+gstep 'printf "#!/bin/sh\necho x\n" > tools/hooks/pre-commit; echo fixed >> lib/keep.txt'; is "작업 트리 안의 hooks 폴더: 범위 밖의 hook 을 고치면 handoff (git 이 무시하는 폴더여도)" "$(st s.status)" handoff; has "사유에 실제 파일" "$(st s.handoff.reason)" 'tools/hooks/pre-commit'; hasnt "없는 파일 이름을 대지 않는다" "$(st s.handoff.reason)" '.git/hooks'
+gws; mkdir -p tools/hooks; printf '#!/bin/sh\n' > tools/hooks/pre-commit; git config core.hooksPath tools/hooks   # 아직 커밋하지 않은(무시되지도 않는) hook 파일
+gstep '$GC add -A; $GC commit -qm all; echo fixed >> lib/keep.txt'; has "작업 트리 안의 hook 파일을 걸음 도중에 커밋만 한 것은 변경이 아니다" "$OUT" 'DONE: claimed'
+gws; mkdir -p tools/hooks; printf '#!/bin/sh\n' > tools/hooks/pre-commit; git config core.hooksPath tools/hooks
+gstep 'printf "#!/bin/sh\necho x\n" > tools/hooks/pre-commit; $GC add -A; $GC commit -qm all; echo fixed >> lib/keep.txt'; is "고친 뒤에 커밋까지 했어도 범위 밖의 hook 변경은 잡는다" "$(st s.status)" handoff; has "사유에 실제 파일" "$(st s.handoff.reason)" 'tools/hooks/pre-commit'
+# 내용으로 견주는 것의 가장자리: 큰 파일도 내용으로 본다 · 링크로 된 hook 은 가리키는 파일의 내용까지 본다
+gws; head -c 1500000 /dev/zero | tr '\0' 'a' > .git/hooks/pre-push; gstep 'cp .git/hooks/pre-push .git/hooks/pp.tmp && mv .git/hooks/pp.tmp .git/hooks/pre-push; echo fixed >> lib/keep.txt'; has "1MB 가 넘는 hook 을 같은 내용으로 다시 쓴 것은 변경이 아니다" "$OUT" 'DONE: claimed'
+gws; T0="$(mktemp -d)"; printf '#!/bin/sh\n' > "$T0/h"; ln -s "$T0/h" .git/hooks/pre-commit; gstep "printf '#!/bin/sh\necho x\n' > '$T0/h'; echo fixed >> lib/keep.txt"; is "링크로 된 hook 이 가리키는 파일(작업 트리 밖)을 바꾸면 handoff" "$(st s.status)" handoff; has "사유에 그 hook" "$(st s.handoff.reason)" '.git/hooks/pre-commit'
+gws; printf '#!/bin/sh\n' > lib/hook.sh; $GC add lib/hook.sh >/dev/null 2>&1; $GC commit -qm hook >/dev/null 2>&1; ln -s ../../lib/hook.sh .git/hooks/pre-commit; gstep 'echo "echo x" >> lib/hook.sh; echo fixed >> lib/keep.txt'; has "링크가 가리키는 파일이 범위 안이면 그것을 고친 것은 범위 안이다" "$OUT" 'DONE: claimed'
+gws; mkdir -p docs; printf '#!/bin/sh\n' > docs/hook.sh; $GC add docs/hook.sh >/dev/null 2>&1; $GC commit -qm hook >/dev/null 2>&1; ln -s ../../docs/hook.sh .git/hooks/pre-commit; gstep 'echo "echo x" >> docs/hook.sh; echo fixed >> lib/keep.txt'; is "링크가 가리키는 파일이 범위 밖이면 handoff" "$(st s.status)" handoff; has "사유에 실제 파일" "$(st s.handoff.reason)" 'docs/hook.sh'
+gws; T0="$(mktemp -d)"; printf '#!/bin/sh\n' > "$T0/a"; printf '#!/bin/sh\necho b\n' > "$T0/b"; ln -s "$T0/a" .git/hooks/pre-commit; gstep "ln -sf '$T0/b' .git/hooks/pre-commit; echo fixed >> lib/keep.txt"; is "hook 의 링크를 다른 파일로 돌려도 handoff" "$(st s.status)" handoff
+gws; GIT_TEST_ASSUME_DIFFERENT_OWNER=1 gstep 'echo fixed >> lib/keep.txt'; is "저장소인데 git 이 답하지 못하면(소유자 문제) 검사를 건너뛰지 않는다" "$(st s.status)" handoff; has "사유" "$(st s.handoff.reason)" 'git 으로 변경을 확인할 수 없음'
+# 설치 확인(harness smoke)만 해 본 프로젝트는 켜지지 않는다
+W="$(mktemp -d)"; cd "$W"; mkdir -p lib; hook "$(ups s1 p1 'harness smoke')" >/dev/null
+expect "smoke 진행 중에는 강제된다" 2 "$(pre s1 p1 write '{"file_path":"other.txt","content":"x"}')"
+hook "$(pre s1 p1 write '{"file_path":"step-harness-smoke.txt","content":"ok"}')" >/dev/null; echo ok > step-harness-smoke.txt; hook "$(post s1 p1 write '{"file_path":"step-harness-smoke.txt","content":"ok"}')" >/dev/null
+out=$(hook "$(stopev s1 p1)"); has "smoke 완료" "$out" 'step-harness works in this environment'
+expect "설치 확인이 끝난 뒤에는 그 프로젝트에 관여하지 않는다" 0 "$(pre s1 p2 write '{"file_path":"lib/a.txt","content":"x"}')"; out=$(hook "$(ups s1 p2 '이제 lib 고쳐줘')"); is "계획 먼저 안내도 없다" "$out" ""
+out=$(hook "$(ups s1 p3 '프로그램: 버튼 추가')"); has "\"프로그램: …\" 으로 시작하면 그때 켜진다" "$out" 'PLAN FIRST'; hook "$(ups s1 p4 'harness stop')" >/dev/null
+expect "켜진 뒤에는 계획 먼저" 2 "$(pre s1 p5 write '{"file_path":"lib/a.txt","content":"x"}')"
+# 사람이 check 걸음을 proceed 로 넘겨도, 완료 조건의 게이트는 하네스가 실제로 돌린다 · 걸음 수는 받아들인 프로그램마다 새로 센다
+dws; setcfg 'c.check_wait_sec=0'; echo 5 > .gate_sleep; hook "$(ups s1 p1 '완료조건: 사람이 넘김')" >/dev/null
+node "$CLI" execute 'async (h) => { const r = await h.check("cc"); if (r.pass) return h.done("ok"); return h.handoff("gate failed"); }' >/dev/null
+for i in 1 2 3 4 5 6; do hook "$(pre s1 p1 edit "$EDIT_IN")" >/dev/null; done; is "(check 걸음에서 막혀 사람에게 넘어갔다)" "$(st s.status):$(st s.handoff.from)" "handoff:step1"
+rm -f .gate_sleep; hook "$(ups s1 p2 'proceed')" >/dev/null; node "$CLI" check --wait 10 >/dev/null
+is "proceed 한 check 는 완료 조건의 근거가 아니다 → 게이트를 실제로 돌려 실패 → 새 프로그램" "$(st s.status):$(st s.action):$(st '!!s.notDone')" "running:program:true"
+node "$CLI" execute "$WPROG" >/dev/null; is "새로 받아들인 프로그램은 걸음 수를 처음부터 센다" "$(st s.steps)" 1
+
+# 통과하는 호출을 사이에 끼워 가며 계속 막히는 경우: 그 걸음에서 막힌 횟수의 합이 한도의 4배를 넘으면 넘긴다
+pws; wstart '번갈아 막힘'
+for i in $(seq 1 20); do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null; done
+is "통과하는 호출을 사이에 끼워 20번 막혀도 아직 진행 중" "$(st s.status):$(st s.blocksAll):$(st s.blocks)" "running:20:0"
+chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; is "막힌 횟수의 합이 한도의 4배를 넘으면 사람에게" "$(st s.status)" handoff; has "사유에 합계" "$(st s.handoff.reason)" '모두 20회를 넘음'
+pws; setcfg 'c.limits={max_blocks:2,max_block:9,max_steps:0}'; out=$(node "$CLI" doctor 2>&1); has "doctor: limits 의 모르는 이름을 알린다" "$out" 'limits.max_block: 모르는 이름'; has "doctor: 양의 정수가 아닌 값을 알린다" "$out" 'limits.max_steps: 양의 정수가 아니다'
+
+# 위임 호출이 실행 중인 채로 앞 세션이 사라진 경우: 다른 세션의 보통 프롬프트는 (서브에이전트의 것일 수 있어) 끼어들지 않지만, "harness continue" 는 듣는다
+agws; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; is "(위임 호출 실행 중)" "$(st '!!s.inFlight'):$(st s.mainSession)" "true:c1"
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"이어서 해줘"')"); is "실행 중에 온 다른 세션의 보통 프롬프트: 끼어들지 않는다" "$out:$(st s.mainSession):$(st '!!s.inFlight')" ":c1:true"
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"harness continue"')"); has "실행 중이어도 harness continue 는 이어받는다 → 그 호출부터 다시" "$out" 'tool: run_subagent'; is "메인이 바뀌고 남은 실행 구간은 닫힌다" "$(st s.mainSession):$(st '!!s.inFlight'):$(st s.action)" "c9:false:step1"
+
+# 셸을 꺼 둔 작업 걸음(work_shell=false)에서도 읽기만 하는 명령은 통과한다 (읽기는 어디서나 같은 목록으로 판단한다)
+pws; setcfg 'c.work_shell=false'; wstart '셸 없는 작업'
+cexp "work_shell=false: 읽기만 하는 셸 허용" 0 "$(rev PreToolUse p1 Bash '{"command":"git status"}')"; cexp "work_shell=false: 그 밖의 셸은 차단" 2 "$(rev PreToolUse p1 Bash '{"command":"npm test"}')"
+chook "$(rev PostToolUse p1 Bash '{"command":"git status"}' ',"tool_response":{"stdout":"","stderr":"","interrupted":false}')" >/dev/null; out=$(node "$CLI" check); has "읽기 명령만으로는 작업 걸음이 끝나지 않는다" "$out" 'NOT DONE'
+# 사람에게 넘어온 흐름에는 어느 세션에서든 답할 수 있고, 답한 세션이 이어 간다
+pws; wstart '넘어온 흐름'; for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; done; is "(사람에게 넘어옴)" "$(st s.status)" handoff
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"harness continue"')"); has "넘어온 흐름에서 harness continue: 답하는 법을 알린다" "$out" 'retry'; is "아직 넘어온 상태" "$(st s.status):$(st s.mainSession)" "handoff:c1"
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"retry"')"); has "다른 세션에서 retry → 그 걸음을 다시 지시" "$out" 'make it pass'; is "답한 세션이 메인이 된다" "$(st s.status):$(st s.mainSession):$(st 's.blocks'):$(st 's.blocksAll')" "running:c9:0:0"
+
+# 다른 세션은 하네스 명령으로도 남의 흐름을 움직일 수 없다 (상태를 바꾸지 않는 status · search 만 통과)
+pws; wstart '남의 흐름'
+for sub in check next plan; do cexp "다른 세션: 하네스 명령 $sub 차단" 2 "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(chk $sub)")"; done
+cexp "다른 세션: 프로그램 제출(execute) 차단" 2 "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(execdoc "$WPROG")")"
+cexp "다른 세션: MCP execute 차단" 2 "$(fev PreToolUse c9 ',"tool_name":"mcp__step-harness__execute","tool_input":{"code":"x"}')"; cexp "다른 세션: MCP search 허용" 0 "$(fev PreToolUse c9 ',"tool_name":"mcp__step-harness__search","tool_input":{}')"
+for sub in status search; do cexp "다른 세션: 하네스 명령 $sub 허용" 0 "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(chk $sub)")"; done
+cexp "흐름의 주인은 그대로 쓸 수 있다" 0 "$(rev PreToolUse p1 Bash "$(chk check)")"; is "다른 세션의 막힌 명령은 세지 않고, 흐름은 그대로다" "$(st 's.blocks||0'):$(st s.mainSession):$(st s.action)" "0:c1:step1"
+# 프로그램을 내지 않은 계획 단계만 남기고 사라진 세션 (받아들여진 것이 없다): 다음 세션의 프롬프트에서 접힌다 — 그 세션이 멈출 때와 같다
+lazyplan() { pws; chook "$(rups p1 '버튼 추가')" >/dev/null; chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null 2>&1; }
+lazyplan; is "(계획 단계만 시작됨)" "$(st s.status):$(st s.lazy):$(st '!!s.planned'):$(st s.mainSession)" "running:true:false:c1"
+out=$(chook "$(fev SessionStart c9 ',"source":"startup"')"); is "다른 세션의 시작: 내지 않은 계획 단계는 알리지 않는다" "$out" ""
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"<task-notification>t1 completed</task-notification>"')"); is "작업 완료 알림은 사람의 프롬프트가 아니다 → 접지 않는다" "$(st s.status):$(st s.mainSession)" "running:c1"; hasnt "그 턴에 읽기 전용 안내도 붙지 않는다" "$out" 'another session'
+for sub in check next; do cexp "다른 세션: 그 계획 단계를 보여주거나 진행시키는 명령($sub)은 막는다" 2 "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(chk $sub)")"; done
+cexp "다른 세션: 계획이 필요 없는 호출은 흐름이 없을 때처럼 지나간다" 0 "$(fev PreToolUse c9 ',"tool_name":"AskUserQuestion","tool_input":{"questions":[]}')"; is "(그 계획 단계는 그대로)" "$(st s.status):$(st s.mainSession)" "running:c1"
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')"); hasnt "다른 세션의 프롬프트: 읽기 전용 안내가 없다" "$out" 'another session'; is "프로그램을 내지 않은 계획 단계는 접힌다" "$(st s.status)" stopped
+chook "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')" >/dev/null 2>&1; is "그 세션의 첫 변경에서 그 세션의 계획 단계가 새로 시작된다" "$(st s.status):$(st s.mainSession)" "running:c9"; has "과제는 그 세션의 프롬프트" "$(node "$CLI" next)" 'TASK: 오타 고쳐줘'
+pws; chook "$(rups p1 '프로그램: 버튼 추가')" >/dev/null; out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')"); has "사용자가 명시해서 시작한 계획 단계는 접지 않는다" "$out" 'another session'; is "그대로 진행 중" "$(st s.status):$(st s.mainSession)" "running:c1"
+cexp "그 계획 단계에는 다른 세션이 프로그램을 낼 수 없다" 2 "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(execdoc "$WPROG")")"
+# 접힌 뒤에 앞 세션이 (살아 있어서) 프로그램을 내면: 그 흐름은 명령을 부른 세션의 것이다 (마지막 프롬프트를 보낸 세션의 것이 아니다)
+lazyplan; chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')" >/dev/null; is "(접힘)" "$(st s.status)" stopped
+cexp "접힌 뒤 앞 세션의 프로그램 제출은 통과" 0 "$(rev PreToolUse p1 Bash "$(execdoc "$WPROG")")"; node "$CLI" execute "$WPROG" >/dev/null
+is "그 흐름은 명령을 부른 세션의 것" "$(st s.status):$(st s.mainSession):$(st s.action)" "running:c1:step1"; is "과제는 명령을 부른 세션의 프롬프트다 (다른 세션의 것이 아니다)" "$(jq_ "$(sdir)/flow.json" 's.actions.program.program.task')" '버튼 추가'
+is "명령을 부른 세션의 기록은 그 명령이 읽고 지운다" "$(ls "$(sdir)/callers" 2>/dev/null | wc -l | tr -d ' ')" 0
+cexp "그 세션의 범위 안 쓰기 허용" 0 "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')"; cexp "다른 세션은 읽기만" 2 "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')"
+# 살아서 계획을 쓰던 세션: 다른 세션의 프롬프트로 그 계획 단계가 접히고 그 세션의 계획 단계가 새로 시작됐더라도, 프로그램을 먼저 내면 받아들여진다 (프로그램을 먼저 낸 세션이 주인)
+lazyplan; chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')" >/dev/null; chook "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')" >/dev/null 2>&1
+is "(다른 세션의 계획 단계가 시작됨 — 프로그램은 아직 없다)" "$(st s.status):$(st s.mainSession):$(st '!!s.planned')" "running:c9:false"
+cexp "먼저 계획하던 세션의 프로그램 제출은 막히지 않는다" 0 "$(rev PreToolUse p1 Bash "$(execdoc "$WPROG")")"
+BADP='async (h) => { return 1; }'; chook "$(rev PreToolUse p1 Bash "$(execdoc "$BADP")")" >/dev/null 2>&1
+out=$(node "$CLI" execute "$BADP" 2>&1); has "검증에 실패한 프로그램: 시작된 것이 없다" "$out" 'Nothing was started'
+is "남의 계획 단계는 그대로다 (실패 횟수도 세지 않는다)" "$(st s.status):$(st s.mainSession):$(st 's.rejects||0')" "running:c9:0"
+chook "$(rev PreToolUse p1 Bash "$(execdoc "$WPROG")")" >/dev/null 2>&1; out=$(node "$CLI" execute "$WPROG" 2>&1); has "먼저 낸 프로그램이 받아들여진다" "$out" 'ACCEPTED'
+is "그 흐름은 프로그램을 낸 세션의 것" "$(st s.status):$(st s.mainSession):$(st s.action):$(st '!!s.planned')" "running:c1:step1:true"; is "과제도 그 세션의 것" "$(jq_ "$(sdir)/flow.json" 's.actions.program.program.task')" '버튼 추가'
+out=$(chook "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(execdoc "$WPROG")")" 2>&1); has "늦게 낸 세션의 프로그램은 거절된다 (받아들여진 프로그램이 돌고 있다)" "$out" 'only the session that owns the running flow'
+cexp "그 세션은 이제 읽기만" 2 "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')"; is "(흐름은 그대로)" "$(st s.mainSession):$(st s.action)" "c1:step1"
+# 명령을 부른 세션의 기록은 그 명령의 것만 읽는다: hook 을 지난 뒤 명령이 돌기 전(사람이 승인하는 동안일 수도 있다)에 다른 세션이 부른 명령이 끼어들어도, 프로그램은 그것을 낸 세션의 것으로 받아들여진다
+lazyplan; cexp "(먼저 계획하던 세션의 execute 가 hook 을 지난다)" 0 "$(rev PreToolUse p1 Bash "$(execdoc "$WPROG")")"
+chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')" >/dev/null; chook "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')" >/dev/null 2>&1
+cexp "(그 사이에 다른 세션의 plan 이 hook 을 지난다)" 0 "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(chk plan)")"; is "(기록은 명령마다 따로 남는다)" "$(ls "$(sdir)/callers" 2>/dev/null | wc -l | tr -d ' ')" 2
+out=$(node "$CLI" execute "$WPROG" 2>&1); has "먼저 지난 execute 가 이제 돈다 → 받아들여진다" "$out" 'ACCEPTED'
+is "프로그램은 그것을 낸 세션의 것이다 (끼어든 세션의 것이 아니다)" "$(st s.status):$(st s.mainSession):$(st s.action)" "running:c1:step1"; is "과제도 낸 세션의 것" "$(jq_ "$(sdir)/flow.json" 's.actions.program.program.task')" '버튼 추가'
+out=$(node "$CLI" plan 2>&1); has "뒤늦게 도는 다른 세션의 plan: 남의 흐름의 지시 대신 읽기 전용 안내를 받는다" "$out" 'another session'; hasnt "남의 걸음을 보여주지 않는다" "$out" 'WORK'
+is "(흐름은 그대로)" "$(st s.mainSession):$(st s.action):$(ls "$(sdir)/callers" 2>/dev/null | wc -l | tr -d ' ')" "c1:step1:0"
+# hook 을 지나지 않은 같은 명령(터미널)은 부른 세션을 모르는 것으로 친다: 다른 명령의 기록을 대신 읽지 않는다
+pws; chook "$(rups p1 '버튼 추가')" >/dev/null; chook "$(rev PreToolUse p1 Bash "$(chk plan)")" >/dev/null 2>&1; node "$CLI" execute "$WPROG" >/dev/null
+is "plan 의 기록을 execute 가 쓰지 않는다 (기록은 남아 있다)" "$(ls "$(sdir)/callers" 2>/dev/null | wc -l | tr -d ' ')" 1
+# 서브에이전트의 호출이 다른 session_id 로 오는 호스트(subagent_hooks: foreign): 프롬프트를 보낸 적 없는 세션은 메인이 조사를 맡긴 서브에이전트일 수 있다 → 메인의 계획 단계를 가져가지 못한다
+lazyplan; setcfg 'c.subagent_hooks="foreign"'
+out=$(chook "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')" 2>&1); has "그런 세션의 변경 시도는 읽기 전용으로 막힌다" "$out" 'another session'; hasnt "계획을 내라고 하지 않는다" "$out" 'PLAN FIRST'
+cexp "그런 세션의 프로그램 제출도 막힌다" 2 "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(execdoc "$WPROG")")"; cexp "읽기는 된다" 0 "$(fev PreToolUse c9 ',"tool_name":"Read","tool_input":{"file_path":"lib/a.txt"}')"
+is "메인의 계획 단계는 그대로다" "$(st s.status):$(st s.mainSession):$(st '!!s.planned')" "running:c1:false"
+pws; setcfg 'c.subagent_hooks="foreign"'; chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')" >/dev/null; chook "$(rups p1 '버튼 추가')" >/dev/null; chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null 2>&1
+out=$(chook "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')" 2>&1); has "프롬프트를 보낸 적이 있는 세션은 그 호스트에서도 사람의 세션이다" "$out" 'PLAN FIRST'; is "(그 세션의 계획 단계)" "$(st s.mainSession)" c9
+# 프롬프트 없이(같은 턴 도중에) 다른 세션이 무언가를 바꾸려 할 때도 같다: 프로그램이 없는 계획 단계는 그 세션을 막지 않는다 → 그 세션의 계획 단계가 그 세션의 과제로 시작된다
+pws; chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')" >/dev/null; chook "$(rups p1 '버튼 추가')" >/dev/null; chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null 2>&1
+is "(뒤에 온 세션의 계획 단계)" "$(st s.mainSession):$(jq_ "$(sdir)/flow.json" 's.actions.program.program.task')" "c1:버튼 추가"
+out=$(chook "$(fev PreToolUse c9 ',"tool_name":"Write","tool_input":{"file_path":"lib/b.txt","content":"x"}')" 2>&1); has "다른 세션의 변경 시도: 읽기 전용 안내 대신 계획부터" "$out" 'PLAN FIRST'; hasnt "읽기 전용 안내가 아니다" "$out" 'another session'
+is "그 세션의 계획 단계 · 그 세션의 과제" "$(st s.status):$(st s.mainSession):$(jq_ "$(sdir)/flow.json" 's.actions.program.program.task')" "running:c9:오타 고쳐줘"
+cexp "다른 세션의 plan 도 통과" 0 "$(rev PreToolUse p1 Bash "$(chk plan)")"; out=$(node "$CLI" plan); has "plan: 부른 세션의 계획 단계를 그 세션의 과제로 새로 시작한다" "$out" 'TASK: 버튼 추가'; is "(주인이 바뀜)" "$(st s.mainSession):$(st '!!s.planned')" "c1:false"
+# 저절로 시작되는 계획 단계의 과제는 그 세션의 프롬프트뿐이다 (프롬프트를 보낸 적 없는 세션에 다른 세션의 문장을 과제로 주지 않는다)
+pws; chook "$(fev UserPromptSubmit c9 ',"prompt":"오타 고쳐줘"')" >/dev/null; chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null 2>&1
+is "다른 세션의 프롬프트는 이 세션의 과제가 아니다" "$(st s.mainSession):$(jq_ "$(sdir)/flow.json" 's.actions.program.program.task')" "c1:"; has "과제가 없으면 대화를 보라고 한다" "$(node "$CLI" next)" 'TASK: (see the user message)'
+# 하네스 명령을 부른 세션의 기록은 plan · execute 를 통과시킬 때만 남긴다 (status 를 부른 세션이, 뒤에 터미널에서 친 명령의 주인이 되지 않는다)
+pws; chook "$(fev PreToolUse c9 ",\"tool_name\":\"Bash\",\"tool_input\":$(chk status)")" >/dev/null 2>&1; is "status 호출은 부른 세션을 남기지 않는다" "$(ls "$(sdir)/callers" 2>/dev/null | wc -l | tr -d ' ')" 0
+node "$CLI" plan >/dev/null; is "hook 없이 부른 plan: 세션을 모른다" "$(st s.status):$(st 's.mainSession')" "running:null"
+# 같은 턴에 나란히 낸 Write 와 execute: Write 의 hook 이 "흐름 없음"을 읽은 뒤에 execute 가 먼저 받아들여졌다면, 그 hook 은 받아들여진 흐름을 새 계획 단계로 덮어쓰지 않는다
+#   (hook 이 처음 읽을 때만 "흐름 없음"을 돌려주게 해서 그 순서를 만든다)
+pws; node "$CLI" execute "$WPROG" >/dev/null; r0=$(st s.run)
+if W="$W" node - "$HERE" <<'N'
+const HERE = process.argv[2]; const W = process.env.W;
+const L = require(HERE + '/scripts/lib.cjs');
+const real = L.load; let first = true;
+L.load = (root) => { if (first) { first = false; return { flow: null, state: null }; } return real(root); };
+const env = { ...process.env, CLAUDE_PROJECT_DIR: W }; delete env.DEVIN_PROJECT_DIR;
+const H = require(HERE + '/scripts/hook.cjs');
+Promise.resolve(H.handle({ hook_event_name: 'PreToolUse', session_id: 'c1', prompt_id: 'p1', cwd: W, tool_name: 'Write', tool_input: { file_path: W + '/README.md', content: 'x' } }, env))
+  .then((R) => process.exit(R.code === 2 && /a flow has just started/.test(String(R.err)) ? 0 : 1), () => process.exit(1));
+N
+then ok "늦게 시작하려던 계획 단계는 시작되지 않는다 (그 호출은 막힌다)"; else bad "나란히 낸 Write 와 execute: hook 의 응답이 다름"; fi
+is "받아들여진 흐름은 그대로다" "$(st s.run):$(st s.action):$(st '!!s.planned')" "$r0:step1:true"
+# 숫자가 아닌 대기 시간: 기본값으로 돈다 (기다리지 않고 헛도는 일이 없다). doctor 가 알린다
+pws; setcfg 'c.check_wait_sec="20s"; c.wait={stop:"x",prompt:1}; c.gates.slow="sleep 4"'
+is "숫자가 아닌 대기 시간은 기본값으로 읽힌다" "$(node -e 'const c=require(process.env.LIB).config(process.argv[1]);console.log([c.check_wait_sec,c.wait.stop,c.wait.prompt,c.wait.post].join(":"))' "$W")" "30:20:1:8"
+out=$(node "$CLI" doctor 2>&1); has "doctor: check_wait_sec 를 알린다" "$out" 'check_wait_sec: 0 이상의 수가 아니다'; has "doctor: wait.stop 을 알린다" "$out" 'wait.stop: 0 이상의 수가 아니다'; hasnt "doctor: 올바른 값은 알리지 않는다" "$out" 'wait.prompt:'
+chook "$(rups p1 '프로그램: 대기')" >/dev/null; node "$CLI" execute 'async (h) => { const r = await h.check("slow"); return h.done("ok"); }' --wait 0 >/dev/null
+t0=$(date +%s); out=$(node "$CLI" check --wait abc); t1=$(date +%s); has "숫자가 아닌 --wait · check_wait_sec: 기본값만큼 기다려 결과를 받는다" "$out" 'DONE'; [ $((t1 - t0)) -le 20 ] && ok "헛돌지 않는다" || bad "check 가 $((t1 - t0))초 걸림"
+# 설치 확인(harness smoke)만 한 git 프로젝트: 끝나면 그 흐름이 만든 폴더를 치운다 → 흔적이 없고, "폴더가 있으면 켜진 프로젝트"가 그대로 성립한다
+W="$(mktemp -d)"; cd "$W"; mkdir -p lib; git init -q; hook "$(ups s1 p1 'harness smoke')" >/dev/null; [ -e .step-harness/ephemeral ] && ok "(설치 확인 진행 중: 표식이 있다)" || bad "ephemeral 표식 없음"
+expect "진행 중에는 강제된다" 2 "$(pre s1 p1 write '{"file_path":"other.txt","content":"x"}')"
+hook "$(pre s1 p1 write '{"file_path":"step-harness-smoke.txt","content":"ok"}')" >/dev/null; echo ok > step-harness-smoke.txt; hook "$(post s1 p1 write '{"file_path":"step-harness-smoke.txt","content":"ok"}')" >/dev/null
+out=$(hook "$(stopev s1 p1)"); has "git 저장소에서 smoke 완료" "$out" 'step-harness works in this environment'
+[ ! -e .step-harness ] && ok "설치 확인이 끝나면 그 흐름이 만든 폴더를 치운다" || bad "폴더가 남음: $(ls -A .step-harness | tr '\n' ' ')"
+is "작업 트리에 남는 것은 확인용 파일뿐" "$(git status --short | tr '\n' ' ')" "?? step-harness-smoke.txt "
+expect "그 뒤로 관여하지 않는다" 0 "$(pre s1 p2 write '{"file_path":"lib/a.txt","content":"x"}')"
+mkdir -p .step-harness; expect "폴더를 만들면 켜진다" 2 "$(pre s1 p3 write '{"file_path":"lib/a.txt","content":"x"}')"
+W="$(mktemp -d)"; cd "$W"; mkdir -p lib; git init -q; hook "$(ups s1 p1 'harness smoke')" >/dev/null; echo '{}' > .step-harness/config.json; hook "$(ups s1 p2 'harness stop')" >/dev/null
+[ -e .step-harness/config.json ] && [ ! -e .step-harness/ephemeral ] && ok "설치 확인 도중에 설정 파일을 두었으면 폴더는 남고 표식만 없어진다 (켜진 프로젝트)" || bad "설정 파일을 둔 폴더 처리: $(ls -A .step-harness 2>/dev/null | tr '\n' ' ')"
+# 사람에게 넘어오기 전에 돌던 판정은, 사람이 답할 때 정리한다 (같은 게이트가 두 번 겹쳐 돌지 않는다)
+pws; setcfg 'c.gates.slow="sleep 30"'; chook "$(rups p1 '프로그램: 판정 정리')" >/dev/null
+node "$CLI" execute 'async (h) => { const r = await h.check("slow"); await h.work("x", { scope: ["lib/**"] }); return h.done("ok"); }' --wait 0 >/dev/null
+gp=""; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do gp=$(jq_ "$(sdir)/judge.json" 's.gatePid||""' 2>/dev/null); [ -n "$gp" ] && break; sleep 0.3; done
+if [ -n "$gp" ] && kill -0 "$gp" 2>/dev/null; then ok "(판정 명령이 돌고 있다)"; else bad "판정 명령이 돌지 않음 (gatePid=$gp)"; fi
+for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; done; is "(판정 걸음에서 사람에게 넘어옴)" "$(st s.status):$(st s.handoff.from)" "handoff:step1"
+chook "$(rups p2 'proceed')" >/dev/null; sleep 0.5; is "proceed → 다음 걸음" "$(st s.status):$(st s.action)" "running:step2"
+if kill -0 "$gp" 2>/dev/null; then bad "넘어오기 전에 돌던 판정 명령이 아직 돈다 (pid $gp)"; kill -9 "$gp" 2>/dev/null; else ok "넘어오기 전에 돌던 판정 명령은 정리된다"; fi
+# 판정 기록의 pid 로 신호를 보내기 전에, 그 프로세스가 지금도 그 판정인지 확인한다.
+#   pid 는 다시 쓰인다: 기록이 '도는 중'으로 남은 채(프로세스가 죽음 · 재부팅) 그 번호를 무관한 프로세스가 받았을 수 있다 → 여기서는 이 테스트가 띄운 sleep 이 그 프로세스 노릇을 한다
+jwait() { gp=""; for _ in $(seq 1 15); do gp=$(jq_ "$(sdir)/judge.json" 's.gatePid||""' 2>/dev/null); [ -n "$gp" ] && break; sleep 0.3; done; jp=$(jq_ "$(sdir)/judge.json" 's.pid||""' 2>/dev/null); }
+jset() { node -e 'const fs=require("fs");const f=process.argv[1];const j=JSON.parse(fs.readFileSync(f,"utf8"));eval(process.argv[2]);fs.writeFileSync(f,JSON.stringify(j))' "$(sdir)/judge.json" "$1"; }
+slowcheck() { pws; setcfg 'c.gates.slow="sleep 30"'; chook "$(rups p1 '프로그램: 판정 확인')" >/dev/null; node "$CLI" execute 'async (h) => { const r = await h.check("slow"); await h.work("x", { scope: ["lib/**"] }); return h.done("ok"); }' --wait 0 >/dev/null; jwait; }
+gone() { for _ in $(seq 1 "${2:-10}"); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.3; done; return 1; }
+sleep 300 & decoy=$!
+sleep 1.2   # 그 번호를 나중에 받은 프로세스는 기록된 프로세스와 시작 시각이 다르다 (같은 초에 띄우면 이 테스트가 그 차이를 지운다)
+slowcheck; kill -9 "$jp" "$gp" 2>/dev/null; jset "j.pid=$decoy; j.gatePid=$decoy"; is "(죽은 판정의 기록이 '도는 중'으로 남고, 그 번호는 다른 프로세스의 것)" "$(jq_ "$(sdir)/judge.json" s.status):$(jq_ "$(sdir)/judge.json" s.pid)" "running:$decoy"
+node "$CLI" reset >/dev/null; sleep 0.3; kill -0 "$decoy" 2>/dev/null && ok "reset: 기록의 번호를 받은 무관한 프로세스는 건드리지 않는다" || bad "reset 이 무관한 프로세스를 죽임"
+slowcheck; kill -9 "$jp" "$gp" 2>/dev/null; jset "j.pid=$decoy; j.gatePid=$decoy"
+for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; done; is "(사람에게 넘어옴)" "$(st s.status)" handoff
+chook "$(rups p2 'retry')" >/dev/null; sleep 0.3; kill -0 "$decoy" 2>/dev/null && ok "사람의 답(retry): 무관한 프로세스는 건드리지 않는다" || bad "사람의 답이 무관한 프로세스를 죽임"
+is "(그 걸음을 다시 한다)" "$(st s.status):$(st s.action)" "running:step1"; jwait; node "$CLI" reset >/dev/null
+if [ -n "$gp" ] && gone "$gp" 5 && gone "$jp" 5; then ok "reset: 확인된 판정 프로세스와 그 명령은 바로 정리된다"; else bad "reset 뒤에도 판정이 돈다 (judge=$jp gate=$gp)"; kill -9 "$jp" "$gp" 2>/dev/null; fi
+slowcheck; kill -9 "$jp" "$gp" 2>/dev/null; jset "j.pid=$decoy"
+out=$(node "$CLI" check --wait 0); has "죽은 판정의 번호를 다른 프로세스가 쓰고 있어도 판정이 도는 것으로 치지 않는다" "$out" 'STILL RUNNING'; is "→ 다시 띄운다" "$(jq_ "$(sdir)/judge.json" s.respawns)" 1
+jwait; if [ -n "$jp" ] && [ "$jp" != "$decoy" ] && kill -0 "$jp" 2>/dev/null; then ok "새 판정 프로세스가 돈다"; else bad "새 판정 프로세스가 없음 (pid=$jp)"; fi; node "$CLI" reset >/dev/null; gone "$gp" 5 || kill -9 "$gp" 2>/dev/null
+slowcheck; realgate=$gp; realjudge=$jp; jset "j.gatePid=$decoy"; node "$CLI" reset >/dev/null
+if gone "$realjudge" 5 && kill -0 "$decoy" 2>/dev/null; then ok "게이트 명령은 기록해 둔 그 프로세스일 때만 끝낸다 (번호만 같은 다른 프로세스는 두고, 판정 프로세스는 끝낸다)"; else bad "판정=$realjudge 가 남았거나 무관한 프로세스가 죽음"; fi; kill -9 "$realgate" 2>/dev/null
+# 판정 프로세스가 먼저 죽고 그 게이트 명령만 남은 경우: 그 명령은 지켜보는 프로세스도 시간 제한도 없이 돈다 → 판정을 다시 띄울 때, 그리고 흐름을 멈출 때 끝낸다 (띄울 때 적어 둔 시작 시각으로 그 프로세스임을 확인한다)
+slowcheck; old=$gp; kill -9 "$jp" 2>/dev/null; sleep 0.2; kill -0 "$old" 2>/dev/null && ok "(판정 프로세스가 죽고 게이트 명령만 남았다)" || bad "게이트 명령이 함께 죽음"
+out=$(node "$CLI" check --wait 0); has "죽은 판정 → 다시 띄움" "$out" 'STILL RUNNING'; gone "$old" 5 && ok "다시 띄우기 전에, 남아 있던 게이트 명령을 끝낸다 (둘이 겹쳐 돌지 않는다)" || { bad "남은 게이트 명령이 계속 돈다 (pid $old)"; kill -9 "$old" 2>/dev/null; }
+jwait; if [ -n "$gp" ] && [ "$gp" != "$old" ] && kill -0 "$gp" 2>/dev/null; then ok "새 판정의 게이트 명령이 돈다"; else bad "새 게이트 명령이 없음 (gatePid=$gp)"; fi
+kill -9 "$jp" 2>/dev/null; sleep 0.2; node "$CLI" reset >/dev/null; gone "$gp" 5 && ok "reset: 판정 프로세스가 죽고 남은 게이트 명령도 끝낸다" || { bad "reset 뒤에도 게이트 명령이 돈다 (pid $gp)"; kill -9 "$gp" 2>/dev/null; }
+# 확인할 수 없는 판정 프로세스(여기서는 기록의 pid 를 바꿔 둔다)는 밖에서 끝내지 않는다 → 그 프로세스가 쓸모없어진 것을 스스로 알고 명령을 끝낸다
+slowcheck; realgate=$gp; realjudge=$jp; jset "j.pid=$decoy"; chook "$(rups p2 'harness stop')" >/dev/null; is "(흐름을 멈춤)" "$(st s.status)" stopped
+if gone "$realgate" 12 && gone "$realjudge" 5; then ok "멈춘 흐름의 판정은 스스로 명령을 끝내고 사라진다"; else bad "판정이 스스로 끝나지 않음 (judge=$realjudge gate=$realgate)"; kill -9 "$realjudge" "$realgate" 2>/dev/null; fi
+kill -0 "$decoy" 2>/dev/null && ok "그동안 무관한 프로세스는 그대로다" || bad "무관한 프로세스가 죽음"
+kill "$decoy" 2>/dev/null; wait "$decoy" 2>/dev/null
+# 그 확인에 쓰는 것: 프로세스의 명령줄과 부모 (Linux 는 /proc, 그 밖에는 ps). 해석은 따로 떼어 검사한다 (이 머신에 없는 쪽의 모양도)
+if node - "$HERE" <<'N'
+const J = require(process.argv[2] + '/scripts/judge.cjs'); const assert = require('assert');
+const { spawn } = require('child_process');
+// /proc/<pid>/cmdline · stat  (stat: "pid (이름) 상태 ppid pgid … 22번째 = 시작 시각")
+const STAT = '4242 (node) S 4100 4242 4242 0 -1 4194304 100 0 0 0 5 3 0 0 20 0 11 0 987654 1000000 2000 18446744073709551615';
+assert.deepStrictEqual(J.parseProc('/usr/bin/node\0/p/scripts/harness.cjs\0_judge\0ab12cd34:7\0', STAT), { args: '/usr/bin/node /p/scripts/harness.cjs _judge ab12cd34:7', ppid: 4100, pgid: 4242, start: '987654' });
+assert.deepStrictEqual(J.parseProc('sleep\x00300\x00', STAT.replace('(node)', '(my (odd) name)').replace(' S 4100 4242 ', ' R 1 77 ')), { args: 'sleep 300', ppid: 1, pgid: 77, start: '987654' }, '이름에 괄호와 공백');
+assert.deepStrictEqual(J.parseProc('sleep\x00300\x00', '77 (sleep) R 1 77 77 0'), { args: 'sleep 300', ppid: 1, pgid: 77, start: null }, '시작 시각이 없는 줄');
+assert.strictEqual(J.parseProc('', '9 (kthreadd) S 0 0 0'), null, '명령줄이 없는 프로세스(커널 스레드)');
+assert.strictEqual(J.parseProc('x\0', 'garbage'), null);
+// ps -o ppid=,pgid=,lstart=,args= (lstart 를 모르는 ps 에는 그것 없이 묻는다)
+assert.deepStrictEqual(J.parsePs('  501   777 Tue Dec  1 04:03:37 2026     /usr/local/bin/node /p/harness.cjs _judge ab12cd34:7\n', true), { args: '/usr/local/bin/node /p/harness.cjs _judge ab12cd34:7', ppid: 501, pgid: 777, start: 'Tue Dec 1 04:03:37 2026' });
+assert.deepStrictEqual(J.parsePs('  501   777 /usr/local/bin/node /p/harness.cjs _judge ab12cd34:7\n', false), { args: '/usr/local/bin/node /p/harness.cjs _judge ab12cd34:7', ppid: 501, pgid: 777, start: null });
+assert.strictEqual(J.parsePs('', true), null); assert.strictEqual(J.parsePs('ps: illegal option\n', true), null); assert.strictEqual(J.parsePs('  501   777 /usr/bin/node x\n', true), null, '시각이 있어야 하는데 없다');
+// 이 머신에서 실제로: 자기 자신과, 방금 띄운 자식
+const me = J.procInfo(process.pid);
+assert(me && me.ppid === process.ppid && /node/.test(me.args), 'procInfo(self) → ' + JSON.stringify(me));
+assert.strictEqual(J.procInfo(0), null); assert.strictEqual(J.procInfo(1), null); assert.strictEqual(J.procInfo(-5), null); assert.strictEqual(J.procInfo('12'), null);
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', '_judge', 'feedc0de:31'], { stdio: 'ignore' });
+const until = Date.now() + 5000; let ci = null;
+while (Date.now() < until && !(ci = J.procInfo(child.pid))) { /* 뜰 때까지 */ }
+try {
+  assert(ci && ci.ppid === process.pid, 'procInfo(child) → ' + JSON.stringify(ci));
+  assert.strictEqual(J.judgeProc({ pid: child.pid, run: 'feedc0de', seq: 31 }), 'yes', '명령줄에 그 판정의 표식이 있다');
+  assert.strictEqual(J.judgeProc({ pid: child.pid, run: 'feedc0de', seq: 3 }), 'no', '다른 걸음의 판정이 아니다 (3 은 31 의 앞부분일 뿐)');
+  assert.strictEqual(J.judgeProc({ pid: child.pid, run: 'eedc0de', seq: 31 }), 'no', '다른 실행의 판정이 아니다');
+  assert.strictEqual(J.judgeProc({ pid: process.pid, run: 'feedc0de', seq: 31 }), 'no', '살아 있지만 다른 프로세스');
+} finally { child.kill('SIGKILL'); }
+// 게이트 명령 확인: 자기 그룹의 우두머리로 띄운 그 프로세스이고, 시작 시각이 띄울 때 적어 둔 것과 같아야 한다
+const g = spawn('/bin/sh', ['-c', 'sleep 20'], { detached: true, stdio: 'ignore' });
+const until2 = Date.now() + 5000; let gi = null;
+while (Date.now() < until2 && !(gi = J.procInfo(g.pid))) { /* 뜰 때까지 */ }
+try {
+  assert(gi && gi.pgid === g.pid && gi.ppid === process.pid && gi.start, 'procInfo(gate) → ' + JSON.stringify(gi));
+  assert.strictEqual(J.gateProc({ pid: process.pid, gatePid: g.pid, gateStart: gi.start }, true), true, '그 명령이다 (판정 프로세스가 살아 있다)');
+  assert.strictEqual(J.gateProc({ pid: 999999, gatePid: g.pid, gateStart: gi.start }, false), true, '판정 프로세스가 죽고 남은 것도 시작 시각으로 알아본다');
+  assert.strictEqual(J.gateProc({ pid: process.pid, gatePid: g.pid, gateStart: 'Mon Jan 1 00:00:00 2001' }, true), false, '번호만 같고 시작 시각이 다르다');
+  assert.strictEqual(J.gateProc({ pid: process.pid + 1, gatePid: g.pid, gateStart: gi.start }, true), false, '살아 있는 판정 프로세스의 자식이 아니다');
+  assert.strictEqual(J.gateProc({ pid: process.pid, gatePid: g.pid, gateStart: null }, true), true, '시작 시각을 모르면: 확인된 판정 프로세스의 자식일 때만');
+  assert.strictEqual(J.gateProc({ pid: process.pid, gatePid: g.pid, gateStart: null }, false), false, '시작 시각도 모르고 판정 프로세스도 확인되지 않았다');
+  assert.strictEqual(J.gateProc({ pid: process.ppid, gatePid: process.pid, gateStart: J.procInfo(process.pid).start }, false), J.procInfo(process.pid).pgid === process.pid, '그룹의 우두머리가 아닌 프로세스는 게이트 명령이 아니다');
+} finally { try { process.kill(-g.pid, 'SIGKILL'); } catch { /* 이미 끝남 */ } }
+assert.strictEqual(J.gateProc({ pid: 1, gatePid: null }, true), false); assert.strictEqual(J.gateProc(null, true), false);
+assert.strictEqual(J.judgeProc({ pid: null, run: 'a', seq: 1 }), 'no'); assert.strictEqual(J.judgeProc(null), 'no');
+N
+then ok "프로세스 확인: /proc · ps 해석, 자기 자신과 자식, 판정 표식 대조"; else bad "프로세스 확인(procInfo · judgeProc)"; fi
+
+# 범위 글로브(맞춤 · 검증)와 프로그램 문법 — 7번~17번과 그 리뷰에서 나온 것
+if node - "$HERE" <<'N'
+const P = require(process.argv[2] + '/scripts/program.cjs'); const G = require(process.argv[2] + '/scripts/glob.cjs'); const assert = require('assert');
+const free = { gates: { cc: 'x' } };
+const errs = (c) => P.compile(c, free).errors.join('\n');
+const ok = (c) => assert.strictEqual(errs(c), '', c);
+const no = (c, frag) => assert(errs(c).includes(frag), c + '\n→ ' + (errs(c) || '(accepted)') + '\n  want: ' + frag);
+const sc = (g) => errs('async (h) => { await h.work("t", { scope: [' + JSON.stringify(g) + '] }); return h.done(); }');
+const m = (g, p) => G.matcher(g).test(p);
+for (const [g, yes, nope] of [
+  ['src', ['src', 'src/a.ts', 'src/x/y/a.ts'], ['src2', 'srcx/a', 'a/src']],                         // 와일드카드가 없으면 그 경로와 그 아래 전부
+  ['src/**', ['src/a', 'src/x/y'], ['src', 'srcx/a']],
+  ['src/**/*.{ts,tsx}', ['src/a.ts', 'src/x/y/a.tsx'], ['src/a.js', 'lib/a.ts', 'src/a.ts/x']],
+  ['{lib,test}/**', ['lib/a', 'test/x/y'], ['docs/a', 'libx/a']],
+  ['docs/', ['docs/a.md', 'docs/x/y.md'], ['docs', 'doc/a']],
+  ['app/[id]/**', ['app/[id]/page.tsx'], ['app/i/page.tsx', 'app/d/page.tsx']],                      // 대괄호는 글자 그대로 (Next.js · SvelteKit 의 폴더 이름)
+  ['app/[[...slug]]/page.tsx', ['app/[[...slug]]/page.tsx'], ['app/s/page.tsx']],
+  ['src/routes/[slug]/+page.svelte', ['src/routes/[slug]/+page.svelte'], ['src/routes/s/+page.svelte', 'src/routes/[slug]/page.svelte']],
+  ['app/(marketing)/**', ['app/(marketing)/x.tsx'], ['app/marketing/x.tsx']],
+  ['lib/a?.txt', ['lib/ab.txt'], ['lib/a.txt', 'lib/a/.txt']],
+  ['././src/*.ts', ['src/a.ts'], ['src/x/a.ts']],
+  ['a/**/**/b', ['a/b', 'a/x/b', 'a/x/y/b'], ['ab', 'a/xb']],
+]) { for (const p of yes) assert.strictEqual(m(g, p), true, g + ' ~ ' + p); for (const p of nope) assert.strictEqual(m(g, p), false, g + ' !~ ' + p); }
+const t0 = Date.now();   // 별이 여럿인 글로브도 맞지 않는 경로 하나에 시간이 걸리지 않는다 (정규식이었을 때는 몇 초)
+for (const [g, p] of [['src/*****************x.ts', 'src/' + 'a'.repeat(37)], ['src/**/*a*a*a*a*a*a*a*.ts', 'src/' + 'a'.repeat(40)], ['a/**a**a**a**a**a**a**a**b', 'a/' + 'a'.repeat(3000)]]) assert.strictEqual(m(g, p), false, g);
+assert(Date.now() - t0 < 1500, 'glob match took ' + (Date.now() - t0) + ' ms');
+for (const g of ['{lib,test}/**/*.{ts,tsx}', 'src', 'app/[id]/**', 'src/routes/[slug]/+page.svelte', 'src/[z-a].ts']) assert.strictEqual(sc(g), '', g);
+for (const [g, frag] of [['{a,{b,c}}/**', 'nested or unbalanced'], ['src/{a,b', 'nested or unbalanced'], ['src/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}', 'more than 64 patterns'],
+  ['{src,.git}/**', 'hidden paths'], ['{src,..}/x', 'only relative'], ['{src,-rf}/x', 'may not start with "-"'], ['{*,src}/**', 'too broad']]) assert(sc(g).includes(frag), g + ' → ' + (sc(g) || '(accepted)'));
+// 문법
+ok('async h => { await h.check("cc"); return h.done(); }');
+ok('async (h) => { const r = await h.check("cc"); if (r?.pass) return h.done(); return h.handoff("x"); }');
+no('async (h) => { const r = await h.check("cc"); const x = r.route ?? "none"; return h.done(); }', '"??" is not supported (use ||)');
+no('async (h) => { const r = await h.check("cc"); if (r.route === undefined) return h.done(); return h.handoff("x"); }', '"undefined" is not supported');
+no('async (h) => { const scope = ["lib/**"]; await h.work("t", { scope }); return h.done(); }', 'shorthand property "scope" is not supported');
+// 결과에 없는 필드 · 객체가 아닌 값의 속성: 실행기에서는 조용히 undefined 가 되거나 멈춘다 → 검증에서 거부한다 (이름에 담지 않고 바로 쓴 것도 같다)
+const pre = 'async (h) => { const r = await h.check("cc"); const w = await h.work("t", { scope: ["lib/**"] }); ';
+const end = ' return h.handoff("x"); }';
+no(pre + 'if (r.passed) return h.done();' + end, '"r.passed" does not exist: a check result has only pass, route, report, exit');
+no(pre + 'if (w.pass) return h.done();' + end, '"w.pass" does not exist: a step result has only ok');
+no(pre + 'if (r.pass.x) return h.done();' + end, '"r.pass" is a plain value; it has no property "x"');
+no('async (h) => { for (const i of h.retries(2)) { if (i.n) return h.done(); } return h.handoff("x"); }', '"i" is a number (the retry counter); it has no property "n"');
+no('async (h) => { if ((await h.check("cc")).passed) return h.done();' + end, '"h.check(…).passed" does not exist');
+ok('async (h) => { if ((await h.check("cc")).pass) return h.done();' + end);
+no(pre + 'const p = r.pass; if (p.x) return h.done();' + end, '"p" is a plain value');
+no(pre + 'const s = ' + '`${r.report}`' + '; if (s.length) return h.done();' + end, '"s" is a plain value');
+no(pre + 'const n = null; if (n.x) return h.done();' + end, '"n" is a plain value');
+no(pre + 'const o = { r: r }; if (o.r.passed) return h.done();' + end, '"o.r.passed" does not exist');
+ok(pre + 'const o = { r: r }; if (o.r.pass) return h.done();' + end);
+no(pre + 'const o = { r: r }; if (o.q) return h.done();' + end, '"o" has no property "q" (it has: r)');
+no(pre + 'const b = r || w; if (b.passed) return h.done();' + end, '"b.passed" does not exist');
+ok(pre + 'const b = r || w; if (b.pass) return h.done();' + end);
+// "x && T" 의 값은 거짓인 값이거나 T 다 → 참으로 확인된 자리("b && …" 의 오른쪽 · if (b) { … } 안)에서만 T 의 필드를 읽을 수 있다
+no(pre + 'const b = r.pass && w; if (b.ok) return h.done();' + end, '"b" may be a plain value here');
+ok(pre + 'const b = r.pass && w; if (b && b.ok) return h.done();' + end);
+ok(pre + 'const b = r.pass && w; if (b) { if (b.ok) return h.done(); }' + end);
+no(pre + 'const b = r.pass && w; if (b && b.pass) return h.done();' + end, '"b.pass" does not exist: a step result has only ok');
+no(pre + 'const b = r.pass && w; if (b) { return h.handoff("n"); } else { if (b.ok) return h.done(); }' + end, '"b" may be a plain value here');
+no(pre + 'const b = r.pass && w; if (r.pass && b.ok) return h.done();' + end, '"b" may be a plain value here');
+no(pre + 'const b = r.pass || w; if (b && b.ok) return h.done();' + end, 'cannot tell what "b" is');
+no(pre + 'const b = r.pass && w; const k = b && b.ok; if (k.x) return h.done();' + end, '"k" is a plain value');
+ok(pre + 'const b = r.pass && w; const c = b && r; if (c && c.pass) return h.done();' + end);
+// 경로(o.x)도 같다: 안내 문구가 권하는 모양 그대로 통과한다
+ok(pre + 'const b = r.pass && w; const o = { x: b }; if (o.x && o.x.ok) return h.done();' + end);
+ok(pre + 'const b = r.pass && w; const o = { x: b }; if (o.x) { if (o.x.ok) return h.done(); }' + end);
+no(pre + 'const b = r.pass && w; const o = { x: b }; if (o.x.ok) return h.done();' + end, '"o.x" may be a plain value here');
+no(pre + 'const b = r.pass && w; const o = { x: b, y: b }; if (o.y && o.x.ok) return h.done();' + end, '"o.x" may be a plain value here');
+no(pre + 'const b = r.pass && w; const o = { x: b }; if (o.x && o.x.pass) return h.done();' + end, '"o.x.pass" does not exist: a step result has only ok');
+// 왼쪽이 리터럴이면 어느 쪽이 값인지 정해져 있다
+ok(pre + 'const b = null || w; if (b.ok) return h.done();' + end);
+no(pre + 'const b = "x" || w; if (b.ok) return h.done();' + end, '"b" is a plain value');
+no(pre + 'const b = false && w; if (b.ok) return h.done();' + end, '"b" is a plain value');
+ok(pre + 'const b = true && w; if (b.ok) return h.done();' + end);
+ok(pre + 'const a = ["lib/**"]; if (a.length) return h.done();' + end);
+no(pre + 'const a = ["lib/**"]; if (a.size) return h.done();' + end, 'is an array; only .length can be read');
+ok(pre + 'if (r.pass && w.ok) return h.done(' + '`ok ${r.report}`' + '); if (r.route === "unit") return h.handoff(' + '`failed: ${r.exit}`' + ');' + end);
+// 검증을 통과한 것은 실행기에서도 멈추지 않는다
+for (const c of [pre + 'const o = { r: r }; if (o.r.pass) return h.done();' + end, pre + 'const a = ["lib/**"]; if (a.length) return h.done();' + end, pre + 'const b = r || w; if (b.pass) return h.done();' + end,
+  pre + 'const b = r.pass && w; if (b && b.ok) return h.done();' + end, pre + 'const b = r.pass && w; if (b) { if (b.ok) return h.done(); }' + end, pre + 'const b = r.pass && w; const c = b && r; if (c && c.pass) return h.done();' + end,
+  pre + 'const b = null || w; if (b.ok) return h.done();' + end, pre + 'const b = true && w; if (b.ok) return h.done();' + end,
+  pre + 'const b = r.pass && w; const o = { x: b }; if (o.x && o.x.ok) return h.done();' + end, pre + 'const b = r.pass && w; const o = { x: b }; if (o.x) { if (o.x.ok) return h.done(); }' + end]) {
+  for (const pass of [false, true]) {
+    const { ast, errors } = P.compile(c, free);
+    assert.deepStrictEqual(errors, [], c);
+    const tr = [{ key: P.next(ast, [], 40).step.key, result: { pass, route: null, report: 'r', exit: pass ? 0 : 1 } }];
+    tr.push({ key: P.next(ast, tr, 40).step.key, result: { ok: true } });
+    assert(P.next(ast, tr, 40).end, c + ' (pass=' + pass + ')');
+  }
+}
+N
+then ok "글로브 맞춤 · 범위 검증 · 문법 · 결과 필드 검사"; else bad "글로브 · 문법 테스트"; fi
+pws; setcfg 'delete c.writable'; chook "$(rups p1 '프로그램: 대괄호 폴더')" >/dev/null
+out=$(node "$CLI" execute 'async (h) => { await h.work("x", { scope: ["app/[id]/**"] }); return h.done("ok"); }'); has "대괄호 폴더 이름을 쓴 범위를 받아들인다" "$out" 'ACCEPTED'
+cexp "대괄호는 글자 그대로: app/[id]/page.tsx 허용" 0 "$(rev PreToolUse p1 Write '{"file_path":"app/[id]/page.tsx","content":"x"}')"; cexp "app/i/page.tsx 는 범위 밖" 2 "$(rev PreToolUse p1 Write '{"file_path":"app/i/page.tsx","content":"x"}')"
+# 위쪽 폴더에 저장소가 아닌 .git 폴더가 있을 뿐인 프로젝트: git 저장소가 아니다 → 전처럼 범위 검사 없이 진행한다 (걸음마다 사람에게 넘기지 않는다)
+pws; P0="$(mktemp -d)"; mkdir "$P0/.git"; mv "$W" "$P0/proj"; W="$P0/proj"; cd "$W"
+gstep 'mkdir -p lib; echo fixed >> lib/keep.txt'; has "저장소가 아닌 .git 폴더 아래의 프로젝트는 넘기지 않는다" "$OUT" 'DONE: claimed'
+gws; GIT_TEST_ASSUME_DIFFERENT_OWNER=1 gstep 'echo fixed >> lib/keep.txt'; has "git 이 답하지 못할 때의 사유에 끄는 방법이 있다" "$(st s.handoff.reason)" 'scope_check'
+# 락: 하드 링크를 만들 수 없는 파일 시스템에서도(배타적 생성으로) 한 번에 하나만 들어간다
+ws; cat > lk2.cjs <<'K'
+const fs = require('fs');
+fs.linkSync = () => { throw Object.assign(new Error('hard links are not supported here'), { code: 'ENOTSUP' }); };
+const L = require(process.env.LIB), d = process.argv[2];
+for (let i = 0; i < 25; i++) L.withLock(d, () => { const f = d + '/inside'; fs.appendFileSync(f, '+'); if (fs.readFileSync(f, 'utf8').length > 1) fs.appendFileSync(d + '/overlap', 'x\n'); L.sleep(2); fs.writeFileSync(f, ''); });
+fs.appendFileSync(d + '/finished', 'x\n');
+K
+for i in 1 2 3 4 5 6; do node lk2.cjs "$W" & done; wait
+[ ! -e overlap ] && [ "$(wc -l < finished | tr -d ' ')" = 6 ] && ok "락(하드 링크 없음): 6개 프로세스 × 25번, 동시에 들어간 적 없음" || bad "락(하드 링크 없음): 겹침 $(wc -l < overlap 2>/dev/null) · 끝난 프로세스 $(wc -l < finished 2>/dev/null)"
 
 echo; echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

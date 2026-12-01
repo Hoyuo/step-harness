@@ -16,6 +16,8 @@ const RESERVED = new Set(['done', 'handoff']);
 const BUILTINS = { last_report: `${L.DIR}/last-report.txt` };
 const DEFAULTS = { max_visits: 3, max_steps: 40, max_blocks: 5, max_idle_calls: 15, max_stop_blocks: 3,
   check_timeout_sec: 900, check_wait_sec: 30, inflight_ttl_sec: 3600 };
+// 프로그램 흐름에서 설정의 limits 로 바꿀 수 있는 한도와 그 기본값 (check_wait_sec 는 설정의 같은 이름 키가 따로 있다)
+const PROGRAM_LIMITS = Object.fromEntries(Object.entries({ ...DEFAULTS, max_idle_calls: 60 }).filter(([k]) => k !== 'check_wait_sec'));
 
 function loadFile(file) {
   const text = fs.readFileSync(file, 'utf8');
@@ -142,7 +144,7 @@ function handoff(flow, state, reason) {
     handoff: { from: state.action, reason, promptId: state.lastPromptId || null, announced: false } };
 }
 function enter(flow, state, target, reason) {
-  const s = { ...state, receipt: null, inFlight: null, workDone: false, blocks: 0, idle: 0, stopBlocks: 0, rejects: 0, rejected: null, notDone: null, exec: null };
+  const s = { ...state, receipt: null, inFlight: null, workDone: false, blocks: 0, blocksAll: 0, idle: 0, stopBlocks: 0, rejects: 0, rejected: null, notDone: null, exec: null };
   if (target === 'done') return { ...s, status: 'done', action: null, seq: s.seq + 1 };
   if (target === 'handoff') return handoff(flow, s, reason || `${state.action}: flow 정의에 따라 사람에게 넘김`);
   const a = flow.actions[target];
@@ -211,8 +213,10 @@ function startProgram(root, opts = {}) {
   if (bad.length) return { error: `done_when names a gate that is not registered in ${L.DIR}/config.json "gates": ${bad.join(', ')}` };
   const flow = { flow: 'program', root, args: {}, start: 'program', done: 'the program finished',
     actions: { program: { id: 'program', program: { task, done_when: doneWhen }, on: { pass: 'done' } } } };
-  for (const [k, d] of Object.entries(DEFAULTS)) flow[k] = d;
-  flow.max_idle_calls = 60;   // 계획을 세우거나 직접 작업하는 동안에는 읽을 것이 많다
+  // 한도는 설정의 limits 로 바꿀 수 있다 (양의 정수만 받는다). 읽기 반복 한도의 기본은 60: 계획을 세우거나 직접 작업하는 동안에는 읽을 것이 많다
+  const lim = L.config(root).limits || {};
+  for (const [k, d] of Object.entries(PROGRAM_LIMITS)) flow[k] = Number.isInteger(lim[k]) && lim[k] > 0 ? lim[k] : d;
+  flow.check_wait_sec = DEFAULTS.check_wait_sec;   // 프로그램 흐름의 check 는 설정의 check_wait_sec 를 그때그때 읽는다 (harness.cjs check)
   // 언제든 써도 되는 읽기 전용 도구 (config.passive_tools 로 더할 수 있다: 예를 들어 문서를 찾아 주는 MCP 도구)
   flow.passive = [...new Set([...L.DEFAULT_PASSIVE, 'webfetch', 'web_search', 'mcp_list_servers', 'mcp_list_tools', 'mcp_read_resource', ...[].concat(L.config(root).passive_tools || [])])];
   let state = { v: 3, run: crypto.randomBytes(4).toString('hex'), status: 'running', mode: 'session', action: null, seq: 0, steps: 0,
@@ -231,4 +235,4 @@ function resolveFlowPath(root, p) {
   return path.resolve(root, p);
 }
 
-module.exports = { loadFile, lint, compile, start, startProgram, enter, advance, handoff, answer, resolveFlowPath, DEFAULTS, BUILTINS };
+module.exports = { loadFile, lint, compile, start, startProgram, enter, advance, handoff, answer, resolveFlowPath, DEFAULTS, PROGRAM_LIMITS, BUILTINS };

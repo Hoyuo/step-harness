@@ -3,6 +3,7 @@
 // hook 은 도구 호출마다 실행된다. 여기 있는 것은 전부 "파일 몇 개 읽고 끝"이어야 한다.
 const fs = require('fs');
 const path = require('path');
+const GLOB = require('./glob.cjs');
 const crypto = require('crypto');
 
 const DIR = '.step-harness';
@@ -102,9 +103,28 @@ function clearMark(root) { try { fs.unlinkSync(path.join(root, DIR, MARK)); } ca
 function syncMark(root, s) {
   const f = path.join(root, DIR, MARK);
   try {
-    if (!isLive(s)) { fs.unlinkSync(f); return; }
+    if (!isLive(s)) { fs.rmSync(f, { force: true }); sweepEphemeral(root); return; }
     if (!fs.existsSync(f) && fs.existsSync(path.join(root, DIR))) fs.writeFileSync(f, `${s.run || ''} ${new Date().toISOString()}\n`);
   } catch { /* 표식을 맞추지 못해도 흐름은 진행한다 */ }
+}
+// 하네스를 쓰지 않던 프로젝트에서 설치 확인(harness smoke)만 한 경우, 그 흐름이 만든 폴더에는 이 표식이 있다 (hook.cjs). 그 흐름이 끝나면 폴더째 치운다:
+//   설치 확인이 프로젝트에 흔적을 남기지 않고, "폴더가 있으면 켜진 프로젝트"라는 규칙이 그대로 성립한다.
+//   하네스가 만든 것만 지운다. 다른 것이 남으면 폴더와 표식을 그대로 둔다 (표식 = 켜지지 않음). 사람이 설정 파일을 두었으면 켜진 프로젝트다 → 표식만 지운다.
+//   실행 상태가 그 폴더 안에 있으면(git 저장소가 아님) 치우지 않는다 → 표식이 남는다
+const EPHEMERAL = 'ephemeral';
+const GITIGNORE = '*\n!.gitignore\n!router.json\n!config.json\n';
+function sweepEphemeral(root) {
+  const dir = path.join(root, DIR);
+  try {
+    if (!fs.existsSync(path.join(dir, EPHEMERAL))) return;
+    if (fs.existsSync(path.join(dir, 'config.json')) || fs.existsSync(path.join(dir, 'router.json'))) { fs.rmSync(path.join(dir, EPHEMERAL), { force: true }); return; }
+    if (path.resolve(stateDir(root)) === path.resolve(dir)) return;
+    for (const n of ['last-report.txt', MARK]) fs.rmSync(path.join(dir, n), { force: true });
+    fs.rmSync(path.join(dir, 'reports'), { recursive: true, force: true });
+    const gi = path.join(dir, '.gitignore');
+    if (fs.existsSync(gi) && fs.readFileSync(gi, 'utf8') === GITIGNORE) fs.rmSync(gi, { force: true });
+    if (fs.readdirSync(dir).every((n) => n === EPHEMERAL)) { fs.rmSync(path.join(dir, EPHEMERAL), { force: true }); fs.rmdirSync(dir); }
+  } catch { /* 치우지 못하면 표식이 남는다: 그 프로젝트는 켜지지 않은 그대로다 */ }
 }
 function stateLost(root) {
   if (!fs.existsSync(path.join(root, DIR, MARK))) return false;
@@ -117,7 +137,7 @@ function ensureShared(root) {
   try {
     fs.mkdirSync(path.join(root, DIR), { recursive: true });
     const gi = path.join(root, DIR, '.gitignore');
-    if (!fs.existsSync(gi)) fs.writeFileSync(gi, '*\n!.gitignore\n!router.json\n!config.json\n');
+    if (!fs.existsSync(gi)) fs.writeFileSync(gi, GITIGNORE);
   } catch { /* 만들지 못해도 흐름은 진행한다 */ }
 }
 function readJson(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } }
@@ -146,6 +166,38 @@ const isLive = (s) => !!s && (s.status === 'running' || s.status === 'handoff');
 //   → 다른 프로세스가 그 사이를 보더라도 "표식은 있는데 진행 중인 상태가 없다"(= 상태가 지워졌다)로 보이는 순간이 없다
 const saveState = (root, s) => { if (!isLive(s)) syncMark(root, s); writeJson(sp(root, 'state.json'), s); if (isLive(s)) syncMark(root, s); };
 
+// 마지막 프롬프트 = 그 뒤에 저절로 시작되는 계획 단계의 과제(TASK). 세션마다 남긴다: 다른 세션의 문장은 이 세션의 과제가 아니다.
+//   맨 위의 것은 가장 최근 것 하나 (세션을 알려주지 않는 호스트는 이것만 쓴다). by 에는 최근 세션 8개까지
+function notePrompt(root, ev, prompt) {
+  const f = sp(root, 'last-prompt.json');
+  const old = readJson(f, null) || {};
+  const rec = { prompt: String(prompt).slice(0, 4000), pid: ev.prompt_id || null, at: new Date().toISOString() };
+  const by = { ...(old.by && typeof old.by === 'object' && !Array.isArray(old.by) ? old.by : {}) };
+  if (ev.session_id) by[ev.session_id] = rec;
+  const recent = Object.entries(by).sort((a, b) => String((b[1] || {}).at).localeCompare(String((a[1] || {}).at))).slice(0, 8);
+  writeJson(f, { ...rec, sid: ev.session_id || null, by: Object.fromEntries(recent) });
+}
+// 그 세션의 마지막 프롬프트 { prompt, pid, sid }. 그 세션의 것이 없으면 빈 문장 (세션을 모르면 가장 최근 것)
+function promptFor(root, sid) {
+  const p = readJson(sp(root, 'last-prompt.json'), null) || {};
+  const mine = sid && p.by && typeof p.by === 'object' ? p.by[sid] : null;
+  if (mine && typeof mine === 'object') return { prompt: String(mine.prompt || ''), pid: mine.pid || null, sid };
+  if (!sid || !p.sid || p.sid === sid) return { prompt: String(p.prompt || ''), pid: p.pid || null, sid: p.sid || null };
+  return { prompt: '', pid: null, sid };
+}
+// 다른 세션의 흐름이 진행 중일 때 그 세션이 아닌 쪽에 주는 안내 (hook 과 CLI 가 같이 쓴다)
+const FOREIGN_NOTE = 'a flow that was started in another session is still running in this project, so this session is read-only for now. ' +
+  'Tell the user: typing "harness continue" takes that flow over in this session, and "harness stop" discards it.';
+// 그 세션이 프롬프트를 보낸 적이 있는가 (= 사람이 쓰는 세션이다. 메인이 띄운 서브에이전트는 프롬프트를 보내지 않는다)
+const hasPrompted = (root, sid) => { const p = readJson(sp(root, 'last-prompt.json'), null) || {}; return !!(sid && p.by && typeof p.by === 'object' && p.by[sid]); };
+// 프로그램이 아직 받아들여지지 않은 계획 단계인가 (무언가를 바꾸려는 호출이나 하네스 명령으로 저절로 시작된 것).
+//   바뀐 것도 이어 갈 것도 없다 → 다른 세션을 막지 않는다 (그 세션이 프롬프트를 받거나, 무언가를 바꾸려 하거나, 프로그램을 내면 그 세션의 계획 단계로 다시 시작된다)
+function unplanned(flow, state) {
+  if (!flow || !state || state.status !== 'running' || !state.lazy || state.planned) return false;
+  const a = flow.actions && flow.actions[state.action];
+  return !!a && kind(a) === 'program';
+}
+
 // 설정 파일은 사람이 손으로 쓴다. 읽지 못하면(문법 오류 등) 빈 설정으로 치지 않고 예외를 던진다 (e.configError):
 //   빈 설정으로 치면 gates · done_when · writable · work_shell 이 조용히 사라져 강제가 풀린다. hook 은 이 예외를 받아 변경을 막고 사람에게 알린다.
 function config(root) {
@@ -155,7 +207,11 @@ function config(root) {
   }
   if (c == null) c = {};
   if (typeof c !== 'object' || Array.isArray(c)) throw Object.assign(new Error(`${DIR}/config.json must contain one JSON object`), { configError: true });
-  return { ...DEFAULT_CFG, ...c, wait: { ...DEFAULT_CFG.wait, ...(c.wait || {}) } };
+  // 기다리는 시간은 0 이상의 수만 받는다. 아니면 기본값 (숫자가 아닌 값이 그대로 가면 기다림이 NaN 이 되어, 기다리지 않고 헛돈다). doctor 가 알려준다
+  const sec = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
+  const wait = { ...DEFAULT_CFG.wait, ...(c.wait && typeof c.wait === 'object' && !Array.isArray(c.wait) ? c.wait : {}) };
+  for (const k of Object.keys(DEFAULT_CFG.wait)) wait[k] = sec(wait[k], DEFAULT_CFG.wait[k]);
+  return { ...DEFAULT_CFG, ...c, check_wait_sec: sec(c.check_wait_sec, DEFAULT_CFG.check_wait_sec), wait };
 }
 // 서브에이전트 안의 도구 호출이 hook 에 어떻게 보이는가: foreign(다른 session_id) | same(같은 id) | none(hook 이 안 돎)
 // 자동으로 추측하지 않는다 (같은 폴더의 다른 세션과 구분할 수 없다). `harness.cjs doctor --apply` 로 확인해서 정한다. 기본은 same.
@@ -168,6 +224,17 @@ function learn(root, patch) { writeJson(sp(root, 'caps.json'), { ...(readJson(sp
 // ───────── 락 (hook 여러 개 + CLI 가 동시에 상태를 고치지 않게)
 function sleep(ms) { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); }
 function alive(pid) { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
+// 락 파일을 내용까지 갖춘 채로 한 번에 만든다 (이미 있으면 EEXIST). 만든 뒤에 내용을 쓰면, 그 사이에 읽은 프로세스가 빈 파일을 죽은 락으로 보고 치워서 둘이 함께 들어간다
+function createLock(f, content) {
+  const tmp = `${f}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.new`;
+  fs.writeFileSync(tmp, content);
+  try { fs.linkSync(tmp, f); } catch (e) {
+    if (e.code === 'EEXIST') throw e;
+    // 하드 링크를 못 만드는 파일 시스템(FAT · exFAT · 일부 네트워크 마운트): 배타적 생성으로 만든다 (이미 있으면 EEXIST).
+    //   만들고 내용을 쓰는 사이에는 빈 파일로 보일 수 있다 → 빈 락은 "쓰는 중"으로 보고 기다린다 (withLock 의 죽은 락 판정)
+    fs.writeFileSync(f, content, { flag: 'wx' });
+  } finally { try { fs.unlinkSync(tmp); } catch { /* 없음 */ } }
+}
 function withLock(root, fn) {
   const f = sp(root, 'lock');
   const me = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;   // 내 락임을 확인할 표식 (맨 앞은 pid)
@@ -175,15 +242,17 @@ function withLock(root, fn) {
   try { fs.mkdirSync(path.dirname(f), { recursive: true }); } catch { /* 아래에서 락 없이 진행 */ }
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    try { fs.writeFileSync(f, me, { flag: 'wx' }); held = true; break; } catch (e) {
+    try { createLock(f, me); held = true; break; } catch (e) {
       if (e.code !== 'EEXIST') break;
       try {
         const seen = fs.readFileSync(f, 'utf8');
-        if (Date.now() - fs.statSync(f).mtimeMs > 10000 || !alive(parseInt(seen, 10))) {
+        if (Date.now() - fs.statSync(f).mtimeMs > 10000 || (seen !== '' && !alive(parseInt(seen, 10)))) {
           // 죽은 락을 치운다. 여러 프로세스가 동시에 치우려 할 수 있다 → 이름을 바꿔 가져온 뒤, 방금 본 바로 그 락일 때만 버린다
           const grave = `${f}.${process.pid}.stale`;
           fs.renameSync(f, grave);
-          if (fs.readFileSync(grave, 'utf8') !== seen) { try { fs.linkSync(grave, f); } catch { /* 그 사이 새 락이 생겼다 */ } }   // 남의 새 락을 집었다 → 되돌린다
+          if (fs.readFileSync(grave, 'utf8') !== seen) {   // 남의 새 락을 집었다 → 되돌린다 (그 사이 또 새 락이 생겼으면 그대로 둔다)
+            try { fs.linkSync(grave, f); } catch (e2) { if (e2.code !== 'EEXIST') { try { fs.copyFileSync(grave, f, fs.constants.COPYFILE_EXCL); } catch { /* 새 락이 있다 */ } } }
+          }
           try { fs.unlinkSync(grave); } catch { /* 무시 */ }
           continue;
         }
@@ -216,23 +285,12 @@ function inside(root, dir, p) {
   const r = path.relative(canon(dir), canon(path.resolve(root, p)));
   return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
 }
-function globToRe(glob) {
-  let g = glob.replace(/^\.\//, '');
-  if (g.endsWith('/')) g += '**';
-  let re = '';
-  for (let i = 0; i < g.length; i++) {
-    const c = g[i];
-    if (c === '*') {
-      if (g[i + 1] === '*') { i++; if (g[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*'; } else re += '[^/]*';
-    } else if (c === '?') re += '[^/]';
-    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp('^' + re + '$');
-}
+// 범위(scope)의 글로브 하나에 대한 판별기 { test(상대경로) } — 문법과 맞춤은 glob.cjs
+const globMatcher = (glob) => GLOB.matcher(glob);
 function inScope(root, globs, p) {
   const rel = path.relative(canon(root), canon(path.resolve(root, p))).split(path.sep).join('/');
   if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
-  return globs.some((g) => globToRe(g).test(rel));
+  return globs.some((g) => globMatcher(g).test(rel));
 }
 function strings(v, out = []) {
   if (typeof v === 'string') out.push(v);
@@ -268,6 +326,7 @@ function shellWords(cmd) {
     if (c === '\\') {
       if (i + 1 >= cmd.length) return null;
       if (q === '"' && !'"\\$`'.includes(cmd[i + 1])) { cur += c; continue; }   // 큰따옴표 안에서는 이 넷 앞에서만 지워진다
+      if (cmd[i + 1] === '\n' || cmd[i + 1] === '\r') return null;   // 줄 이어쓰기: 셸은 이 둘을 지우고 앞뒤를 붙인다 (`-\<줄바꿈>delete` 는 -delete 다) → 낱말을 믿을 수 없다
       cur += cmd[++i]; has = true; continue;
     }
     if (c === '$' || c === '`') return null;
@@ -355,15 +414,18 @@ const CLI_PATH = String.raw`node${SP}(?:"([^"\`$;&|<>\\\n]*harness\.cjs)"|'([^'\
 const PAD = '[ \\t\\n]*';   // 명령 앞뒤: 공백·탭·빈 줄만
 const RE_SIMPLE = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(next|check|status|plan)(?:${SP}--wait${SP}\d{1,3})?${PAD}$`);
 const RE_SEARCH = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(search)(?:${SP}'[^'\n]*'|${SP}[\w.-]+)?${PAD}$`);
-const RE_EXEC_ARG = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(execute)${SP}'[^']*'${PAD}$`);
+const RE_EXEC_ARG = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(execute)${SP}'([^']*)'${PAD}$`);
 // heredoc 종료 줄은 종료어만 있어야 한다 (뒤에 공백이 붙으면 셸은 그 줄에서 끝내지 않는다 → 본문에 섞여 들어간다)
 const RE_EXEC_DOC = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(execute)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n([\s\S]*)\n\5\n*$`);
-function harnessCmd(root, cmd) {
+function harnessCall(root, cmd) {   // { sub: 하위 명령, program: execute 로 낸 프로그램 본문(그 밖에는 '') } | null
   if (typeof cmd !== 'string') return null;
-  let m = cmd.match(RE_SIMPLE) || cmd.match(RE_SEARCH) || cmd.match(RE_EXEC_ARG);
+  let program = '';
+  let m = cmd.match(RE_SIMPLE) || cmd.match(RE_SEARCH);
+  if (!m) { m = cmd.match(RE_EXEC_ARG); if (m) program = m[5]; }
   if (!m) {
     m = cmd.match(RE_EXEC_DOC);
     if (m && m[6].split('\n').some((l) => l === m[5])) m = null;   // 본문 중간의 종료 줄 = heredoc 뒤에 다른 명령이 붙는다
+    if (m) program = m[6];
   }
   if (!m) return null;
   const file = m[1] || m[2] || m[3];
@@ -372,7 +434,33 @@ function harnessCmd(root, cmd) {
     cliReal = cliReal || fs.realpathSync(HARNESS_CLI);
     if (fs.realpathSync(file) !== cliReal) return null;
   } catch { return null; }
-  return m[4];
+  return { sub: m[4], program };
+}
+const harnessCmd = (root, cmd) => { const c = harnessCall(root, cmd); return c ? c.sub : null; };
+
+// ───────── 하네스 명령(plan · execute)을 부른 세션
+// 명령은 어느 세션이 불렀는지 모른다 → hook 이 그 호출을 통과시키기 직전에 남기고, 명령이 읽고 지운다 (그 명령으로 시작되는 계획 단계는 부른 세션의 것이 된다).
+//   기록은 명령마다 따로 둔다 (하위 명령 + 프로그램 본문의 해시). 한 파일에 두면 hook 과 명령 사이 — 사람이 그 호출을 승인하는 동안일 수도 있다 — 에
+//   다른 세션이 부른 명령의 기록이 그것을 덮어써서, 프로그램이 엉뚱한 세션의 것으로 받아들여진다.
+//   한 시간이 지난 기록은 쓰지 않는다 (승인이 거절되어 명령이 돌지 않은 호출의 기록이 남는다 → 다음에 남길 때 치운다)
+const CALLER_TTL_MS = 3600 * 1000;
+const callerFile = (root, sub, program) => sp(root, 'callers', `${crypto.createHash('sha1').update(`${sub}\n${String(program || '').trim()}`).digest('hex').slice(0, 24)}.json`);
+function noteCaller(root, sub, program, ev) {
+  if (!ev || !ev.session_id) return;
+  try {
+    const f = callerFile(root, sub, program);
+    writeJson(f, { sid: ev.session_id, pid: ev.prompt_id || null, sub, at: new Date().toISOString() });
+    for (const n of fs.readdirSync(path.dirname(f))) {
+      const p = path.join(path.dirname(f), n);
+      try { if (Date.now() - fs.statSync(p).mtimeMs > CALLER_TTL_MS) fs.unlinkSync(p); } catch { /* 그 사이 없어짐 */ }
+    }
+  } catch { /* 남기지 못하면 부른 세션을 모르는 것으로 친다 */ }
+}
+function takeCaller(root, sub, program) {   // { sid, pid } | null (기록이 없다 = hook 없이 터미널에서 불렀다)
+  const f = callerFile(root, sub, program);
+  const c = readJson(f, null);
+  try { fs.unlinkSync(f); } catch { /* 없음 */ }
+  return c && typeof c === 'object' && c.sid && Date.now() - Date.parse(c.at) < CALLER_TTL_MS ? c : null;
 }
 // 이 플러그인의 MCP 서버 도구인가 (scripts/mcp.cjs — 서버 이름 step-harness / step_harness. Devin 의 도구 이름은 mcp__<서버>__<도구>.
 // 플러그인이 띄운 서버에 접두사를 붙이는 클라이언트(mcp__plugin_<플러그인>_<서버>__<도구>)도 받는다)
@@ -525,7 +613,8 @@ function renderNext(flow, state) {
 
 module.exports = {
   DIR, PLUGIN_DIR, HARNESS_CLI, DEVIN_TOOLS, FILE_MUTATORS, NEVER_PASSIVE, DEFAULT_PASSIVE,
-  normTool, isKnownTool, findRoot, sp, stateDir, ensureShared, markStarted, clearMark, stateLost, readJson, readStrict, writeJson, append, log, load, saveState, config, subagentMode, learn, countsAsWork,
-  sleep, alive, withLock, inside, inScope, globToRe, targetPaths, touchesHarness, harnessCmd, scopeViolation,
+  normTool, isKnownTool, findRoot, sp, stateDir, gitDir, ensureShared, markStarted, clearMark, stateLost, EPHEMERAL, DEFAULT_CFG, readJson, readStrict, writeJson, append, log, load, saveState, config, subagentMode, learn, countsAsWork,
+  sleep, alive, withLock, inside, inScope, globMatcher, targetPaths, touchesHarness, harnessCmd, scopeViolation,
   paramsMismatch, kind, effectivePassive, isDup, shq, cli, handoffQuestion, renderNext, isHarnessMcp, registry, gateCmd, readOnlyShell, needsPlan,
+  isLive, notePrompt, promptFor, hasPrompted, unplanned, harnessCall, noteCaller, takeCaller, FOREIGN_NOTE,
 };
