@@ -21,6 +21,9 @@ const label = (step) => (step.op === 'work' ? 'work' : step.op === 'done-check' 
 // 그 세션이 직접 작업하는 걸음에서 쓸 수 있는 도구 (설정: work_shell · work_mcp · exec_allow)
 const workLimits = (cfg) => ({ allow: [...FILE_TOOLS, ...(cfg.work_shell === false ? [] : SHELL_TOOLS)], allow_mcp: cfg.work_mcp !== false,
   ...(Array.isArray(cfg.exec_allow) ? { exec_allow: cfg.exec_allow } : {}) });
+// 위임한 작업자(스킬 · 서브에이전트)에게 거는 제한: 직접 작업하는 걸음과 같은 설정을 따른다 (그러지 않으면 막아 둔 셸 명령을 위임으로 돌릴 수 있다)
+const workerLimits = (cfg) => ({ ...(cfg.work_shell === false ? { no_shell: true } : {}), ...(cfg.work_mcp === false ? { no_mcp: true } : {}),
+  ...(Array.isArray(cfg.exec_allow) ? { exec_allow: cfg.exec_allow } : {}) });
 // 한 걸음 → 엔진의 액션 (hook 이 그대로 강제할 수 있는 모양)
 function actionFor(root, step, id) {
   const cfg = L.config(root);
@@ -33,8 +36,8 @@ function actionFor(root, step, id) {
     return { ...base, check: cmd };
   }
   if (step.op === 'work') return { ...base, work: a0, write_scope: a1, ...workLimits(cfg) };
-  if (step.op === 'skill') return { ...base, tool: 'skill', params: a1 ? { skill: a0, args: a1 } : { skill: a0 }, write_scope: a2 };
-  return { ...base, tool: 'run_subagent', params: { profile: a0, task: a1 }, write_scope: a2 };
+  if (step.op === 'skill') return { ...base, tool: 'skill', params: a1 ? { skill: a0, args: a1 } : { skill: a0 }, write_scope: a2, ...workerLimits(cfg) };
+  return { ...base, tool: 'run_subagent', params: { profile: a0, task: a1 }, write_scope: a2, ...workerLimits(cfg) };
 }
 
 // 마지막으로 파일이 바뀔 수 있었던 걸음 뒤에, 이 게이트가 통과한 기록이 있는가 (있으면 완료 조건으로 다시 돌리지 않는다)

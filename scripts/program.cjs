@@ -17,8 +17,8 @@
 // 그 외(대입, while, 함수 정의, 임의 호출, import …)는 파서가 받지 않는다.
 const path = require('path');
 const GLOB = require('./glob.cjs');
+const { gateCmd } = require('./lib.cjs');
 
-const gateCmd = (g) => (typeof g === 'string' ? g : (g && typeof g.cmd === 'string' ? g.cmd : '')).trim();
 const MAX_RETRIES = 10;
 const MAX_ITERATIONS = 1000;   // 겹친 h.retries 반복 횟수의 곱 상한 (정적)
 const MAX_OPS = 100000;        // 실행 중 문장·반복 횟수 상한 (동적. 일을 하지 않는 반복이 프로세스를 붙잡지 못하게)
@@ -27,6 +27,18 @@ const BAD_PROPS = new Set(['__proto__', 'constructor', 'prototype']);
 const WORK_CALLS = new Set(['check', 'work', 'skill', 'agent']);
 
 // ───────── 토크나이저
+// 문자열 · 템플릿 안의 \ 뒤를 읽는다 → { s: 뜻하는 글자, n: \ 부터 읽은 글자 수 }. 모르는 채로 지나치면 \u00e9 가 'u00e9' 로 바뀌어 과제 문장이 조용히 달라진다
+const ESC = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', v: '\v', 0: '\0', '\n': '' };
+function escapeAt(src, j, err) {
+  const c = src[j + 1];
+  if (c === 'x' || c === 'u') {
+    const m = /^\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\})/.exec(src.slice(j, j + 12));
+    const cp = m ? parseInt(m[1] || m[2] || m[3], 16) : NaN;
+    if (!(cp <= 0x10ffff)) err(`invalid \\${c} escape in string`);
+    return { s: String.fromCodePoint(cp), n: m[0].length };
+  }
+  return { s: Object.prototype.hasOwnProperty.call(ESC, c) ? ESC[c] : c, n: 2 };
+}
 function tokenize(src) {
   const T = [];
   let i = 0, line = 1, col = 1;
@@ -47,7 +59,7 @@ function tokenize(src) {
       let j = i + 1, s = '';
       while (j < src.length && src[j] !== c) {
         if (src[j] === '\n') err('newline in string');
-        if (src[j] === '\\') { const n = src[j + 1]; s += n === 'n' ? '\n' : n === 't' ? '\t' : n; j += 2; } else s += src[j++];
+        if (src[j] === '\\') { const e = escapeAt(src, j, err); s += e.s; j += e.n; } else s += src[j++];
       }
       if (j >= src.length) err('unterminated string');
       T.push({ t: 'str', v: s, ...at }); adv(j + 1 - i); continue;
@@ -58,7 +70,7 @@ function tokenize(src) {
       for (;;) {
         if (j >= src.length) err('unterminated template');
         if (src[j] === '`') break;
-        if (src[j] === '\\') { const n = src[j + 1]; s += n === 'n' ? '\n' : n === 't' ? '\t' : n; j += 2; continue; }
+        if (src[j] === '\\') { const e = escapeAt(src, j, err); s += e.s; j += e.n; continue; }
         if (src[j] === '$' && src[j + 1] === '{') {
           parts.push(s); s = '';
           let depth = 1, k = j + 2;
@@ -453,11 +465,9 @@ function verify(ast, reg = {}) {
   function walkBlock(b, inLoop) {
     scopes.push(new Set());
     let ends = false;
-    b.body.forEach((s, i) => {
+    b.body.forEach((s) => {
       if (ends) E.push(`${at(s)}unreachable statement`);
-      const t = walkStmt(s, inLoop);
-      if (t && i === b.body.length - 1) ends = true;
-      else if (t) ends = true;
+      if (walkStmt(s, inLoop)) ends = true;
     });
     scopes.pop();
     return ends;

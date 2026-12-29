@@ -7,8 +7,9 @@
         "hooks": [
           {
             "type": "command",
-            "command": "STEP_HARNESS_HOOK=claude-layout node \"${CLAUDE_PLUGIN_ROOT}/scripts/hook.cjs\"",
-            "timeout": 10
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/pre-tool-use.sh\"",
+            "timeout": 10,
+            "onFailure": "block"
           }
         ]
       }
