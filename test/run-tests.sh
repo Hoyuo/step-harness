@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # step-harness 시나리오 테스트 — 실제 hook stdin 과 실제 백그라운드 판정 프로세스로 전 경로를 검증한다.
 set -u
+set +B   # 중괄호 확장을 끈다: macOS 기본 bash(3.2)는 "$(… "{a,b}")" 안의 JSON 까지 쪼갠다
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 export STEP_HARNESS_BURST_MS=0   # 여기의 막힌 호출은 하나하나가 별개의 응답이다 (잇따라 온 호출을 한 번으로 세는 것은 [V] 에서 따로 본다)
 export HOOK="$HERE/scripts/hook.cjs"; CLI="$HERE/scripts/harness.cjs"
@@ -1150,7 +1151,7 @@ gws; T0="$(mktemp -d)"; printf '#!/bin/sh\n' > "$T0/h"; ln -s "$T0/h" .git/hooks
 gws; printf '#!/bin/sh\n' > lib/hook.sh; $GC add lib/hook.sh >/dev/null 2>&1; $GC commit -qm hook >/dev/null 2>&1; ln -s ../../lib/hook.sh .git/hooks/pre-commit; gstep 'echo "echo x" >> lib/hook.sh; echo fixed >> lib/keep.txt'; has "링크가 가리키는 파일이 범위 안이면 그것을 고친 것은 범위 안이다" "$OUT" 'DONE: claimed'
 gws; mkdir -p docs; printf '#!/bin/sh\n' > docs/hook.sh; $GC add docs/hook.sh >/dev/null 2>&1; $GC commit -qm hook >/dev/null 2>&1; ln -s ../../docs/hook.sh .git/hooks/pre-commit; gstep 'echo "echo x" >> docs/hook.sh; echo fixed >> lib/keep.txt'; is "링크가 가리키는 파일이 범위 밖이면 handoff" "$(st s.status)" handoff; has "사유에 실제 파일" "$(st s.handoff.reason)" 'docs/hook.sh'
 gws; T0="$(mktemp -d)"; printf '#!/bin/sh\n' > "$T0/a"; printf '#!/bin/sh\necho b\n' > "$T0/b"; ln -s "$T0/a" .git/hooks/pre-commit; gstep "ln -sf '$T0/b' .git/hooks/pre-commit; echo fixed >> lib/keep.txt"; is "hook 의 링크를 다른 파일로 돌려도 handoff" "$(st s.status)" handoff
-gws; GIT_TEST_ASSUME_DIFFERENT_OWNER=1 gstep 'echo fixed >> lib/keep.txt'; is "저장소인데 git 이 답하지 못하면(소유자 문제) 검사를 건너뛰지 않는다" "$(st s.status)" handoff; has "사유" "$(st s.handoff.reason)" 'git 으로 변경을 확인할 수 없음'
+gws; GIT_CONFIG_GLOBAL=/dev/null GIT_TEST_ASSUME_DIFFERENT_OWNER=1 gstep 'echo fixed >> lib/keep.txt'; is "저장소인데 git 이 답하지 못하면(소유자 문제) 검사를 건너뛰지 않는다" "$(st s.status)" handoff; has "사유" "$(st s.handoff.reason)" 'git 으로 변경을 확인할 수 없음'
 # 설치 확인(harness smoke)만 해 본 프로젝트는 켜지지 않는다
 W="$(mktemp -d)"; cd "$W"; mkdir -p lib; hook "$(ups s1 p1 'harness smoke')" >/dev/null
 expect "smoke 진행 중에는 강제된다" 2 "$(pre s1 p1 write '{"file_path":"other.txt","content":"x"}')"
@@ -1468,7 +1469,7 @@ cexp "대괄호는 글자 그대로: app/[id]/page.tsx 허용" 0 "$(rev PreToolU
 # 위쪽 폴더에 저장소가 아닌 .git 폴더가 있을 뿐인 프로젝트: git 저장소가 아니다 → 전처럼 범위 검사 없이 진행한다 (걸음마다 사람에게 넘기지 않는다)
 pws; P0="$(mktemp -d)"; mkdir "$P0/.git"; mv "$W" "$P0/proj"; W="$P0/proj"; cd "$W"
 gstep 'mkdir -p lib; echo fixed >> lib/keep.txt'; has "저장소가 아닌 .git 폴더 아래의 프로젝트는 넘기지 않는다" "$OUT" 'DONE: claimed'
-gws; GIT_TEST_ASSUME_DIFFERENT_OWNER=1 gstep 'echo fixed >> lib/keep.txt'; has "git 이 답하지 못할 때의 사유에 끄는 방법이 있다" "$(st s.handoff.reason)" 'scope_check'
+gws; GIT_CONFIG_GLOBAL=/dev/null GIT_TEST_ASSUME_DIFFERENT_OWNER=1 gstep 'echo fixed >> lib/keep.txt'; has "git 이 답하지 못할 때의 사유에 끄는 방법이 있다" "$(st s.handoff.reason)" 'scope_check'
 # 락: 하드 링크를 만들 수 없는 파일 시스템에서도(배타적 생성으로) 한 번에 하나만 들어간다
 ws; cat > lk2.cjs <<'K'
 const fs = require('fs');
