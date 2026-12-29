@@ -146,6 +146,15 @@ function readStrict(file) {   // 없으면 null, 깨졌으면 예외 (→ hook �
   try { text = fs.readFileSync(file, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
   try { return JSON.parse(text); } catch (e) { throw new Error(`${path.basename(file)} is corrupt: ${e.message}`); }
 }
+// 읽을 수 없는 상태 파일을 옆으로 치운다 (<이름>.corrupt). 사람이 흐름을 버릴 때(harness stop · reset)만 부른다 — 그러지 않으면 버리는 명령까지 같은 파일에서 실패해 풀 방법이 없다
+function setAsideCorrupt(root) {
+  let did = false;
+  for (const dir of new Set([stateDir(root), path.join(path.resolve(root), DIR)])) for (const n of ['state.json', 'flow.json']) {
+    const f = path.join(dir, n);
+    try { readStrict(f); } catch { try { fs.renameSync(f, `${f}.corrupt`); did = true; } catch { /* 옮기지 못함 */ } }
+  }
+  return did;
+}
 function writeJson(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now() % 100000}.tmp`;
@@ -160,7 +169,11 @@ function append(root, file, entry) {
   } catch { /* 기록 실패로 세션을 막지 않는다 */ }
 }
 const log = (root, e) => append(root, 'log.jsonl', e);
-const load = (root) => ({ flow: readStrict(sp(root, 'flow.json')), state: readStrict(sp(root, 'state.json')) });
+function load(root) {
+  const flow = readStrict(sp(root, 'flow.json'));
+  if (flow) flow.root = path.resolve(root);   // 적어 둔 경로가 아니라 지금의 자리: 흐름이 도는 중에 프로젝트 폴더가 옮겨질 수 있다 (안내하는 명령에 들어간다)
+  return { flow, state: readStrict(sp(root, 'state.json')) };
+}
 const isLive = (s) => !!s && (s.status === 'running' || s.status === 'handoff');
 // 표식(진행 중인 흐름이 있다)과 상태를 쓰는 순서: 끝날 때는 표식을 먼저 지우고, 시작할 때는 상태를 먼저 쓴다.
 //   → 다른 프로세스가 그 사이를 보더라도 "표식은 있는데 진행 중인 상태가 없다"(= 상태가 지워졌다)로 보이는 순간이 없다
@@ -188,6 +201,8 @@ function promptFor(root, sid) {
 // 다른 세션의 흐름이 진행 중일 때 그 세션이 아닌 쪽에 주는 안내 (hook 과 CLI 가 같이 쓴다)
 const FOREIGN_NOTE = 'a flow that was started in another session is still running in this project, so this session is read-only for now. ' +
   'Tell the user: typing "harness continue" takes that flow over in this session, and "harness stop" discards it.';
+const FOREIGN_HANDOFF = 'a flow that was started in another session is paused for a human decision, so this session is read-only for now. ' +
+  'Tell the user: "retry", "proceed" or "stop" answers it from here, and "harness continue" takes the paused flow over in this session.';
 // 그 세션이 프롬프트를 보낸 적이 있는가 (= 사람이 쓰는 세션이다. 메인이 띄운 서브에이전트는 프롬프트를 보내지 않는다)
 const hasPrompted = (root, sid) => { const p = readJson(sp(root, 'last-prompt.json'), null) || {}; return !!(sid && p.by && typeof p.by === 'object' && p.by[sid]); };
 // 프로그램이 아직 받아들여지지 않은 계획 단계인가 (무언가를 바꾸려는 호출이나 하네스 명령으로 저절로 시작된 것).
@@ -207,6 +222,11 @@ function config(root) {
   }
   if (c == null) c = {};
   if (typeof c !== 'object' || Array.isArray(c)) throw Object.assign(new Error(`${DIR}/config.json must contain one JSON object`), { configError: true });
+  // 허용 목록이 잘못됐으면 여기서 알린다: 목록이 아니면 제한 없이 도는 셈이 되고, 정규식이 틀리면 셸을 부를 때마다 내부 오류로 막힌다
+  if (c.exec_allow != null) {
+    const bad = !Array.isArray(c.exec_allow) ? 'it must be a list of regular expressions' : c.exec_allow.map((re) => { try { if (typeof re !== 'string') return `${JSON.stringify(re)} is not a string`; new RegExp(`^(?:${re})`); return null; } catch (e) { return e.message; } }).find(Boolean);
+    if (bad) throw Object.assign(new Error(`${DIR}/config.json has an invalid "exec_allow" (${bad})`), { configError: true });
+  }
   // 기다리는 시간은 0 이상의 수만 받는다. 아니면 기본값 (숫자가 아닌 값이 그대로 가면 기다림이 NaN 이 되어, 기다리지 않고 헛돈다). doctor 가 알려준다
   const sec = (v, d) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : d);
   const wait = { ...DEFAULT_CFG.wait, ...(c.wait && typeof c.wait === 'object' && !Array.isArray(c.wait) ? c.wait : {}) };
@@ -235,18 +255,27 @@ function createLock(f, content) {
     fs.writeFileSync(f, content, { flag: 'wx' });
   } finally { try { fs.unlinkSync(tmp); } catch { /* 없음 */ } }
 }
-function withLock(root, fn) {
+// 같은 프로세스가 이미 잡은 락을 또 잡으면 기다리지 않고 그대로 실행한다 (자기 자신을 기다리면 시간 한도까지 멈춰 있게 된다).
+// 기다려도 얻지 못하면: strict 면 예외(e.lockBusy) — PreToolUse 는 상태를 모르는 채로 통과시키지 않는다. 아니면 락 없이 진행한다 (이미 일어난 일의 기록을 잃지 않도록)
+//   기다리는 시간은 부르는 쪽이 정한다 (setLockWait: hook 은 이벤트의 시간 제한 안에서 끝나야 한다)
+const LOCK_STALE_MS = 60000;   // 살아 있는 프로세스의 락이라도 이보다 오래됐으면 치운다 (pid 가 다른 프로세스에 다시 쓰인 경우). 큰 저장소의 git 비교는 몇 초씩 걸릴 수 있다
+let lockWaitMs = 12000;
+const setLockWait = (ms) => { lockWaitMs = ms; };
+const holding = new Set();
+function withLock(root, fn, { strict = false } = {}) {
   const f = sp(root, 'lock');
+  if (holding.has(f)) return fn();
   const me = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`;   // 내 락임을 확인할 표식 (맨 앞은 pid)
-  let held = false;
+  let held = false, busy = false;
   try { fs.mkdirSync(path.dirname(f), { recursive: true }); } catch { /* 아래에서 락 없이 진행 */ }
-  const deadline = Date.now() + 3000;
-  while (Date.now() < deadline) {
+  const deadline = Date.now() + lockWaitMs;
+  for (;;) {
+    if (Date.now() >= deadline) { busy = true; break; }
     try { createLock(f, me); held = true; break; } catch (e) {
       if (e.code !== 'EEXIST') break;
       try {
         const seen = fs.readFileSync(f, 'utf8');
-        if (Date.now() - fs.statSync(f).mtimeMs > 10000 || (seen !== '' && !alive(parseInt(seen, 10)))) {
+        if (Date.now() - fs.statSync(f).mtimeMs > LOCK_STALE_MS || (seen !== '' && !alive(parseInt(seen, 10)))) {
           // 죽은 락을 치운다. 여러 프로세스가 동시에 치우려 할 수 있다 → 이름을 바꿔 가져온 뒤, 방금 본 바로 그 락일 때만 버린다
           const grave = `${f}.${process.pid}.stale`;
           fs.renameSync(f, grave);
@@ -260,7 +289,11 @@ function withLock(root, fn) {
       sleep(12);
     }
   }
+  if (busy) lockWaitMs = Math.min(lockWaitMs, 200);   // 한 번 끝까지 기다려 봤다 → 같은 이벤트 안에서 또 그만큼씩 기다리지 않는다 (hook 의 시간 제한)
+  if (busy && strict) throw Object.assign(new Error('another harness process is still working on the state of this project'), { lockBusy: true });
+  holding.add(f);
   try { return fn(); } finally {
+    holding.delete(f);
     if (held) { try { if (fs.readFileSync(f, 'utf8') === me) fs.unlinkSync(f); } catch { /* 무시 */ } }   // 내 락일 때만 푼다 (너무 오래 걸려 빼앗겼다면 남의 락이다)
   }
 }
@@ -311,6 +344,23 @@ function targetPaths(tool, input) {   // 파일 변경 도구가 건드리는 �
   for (const k of PATH_KEYS) if (input && typeof input[k] === 'string' && input[k]) return [input[k]];
   return null;
 }
+// MCP 도구의 입력에서 그 도구가 건드리는 파일로 보이는 경로들. 무엇을 하는 도구인지는 모른다 → 이름이 경로가 분명한 키는 그대로, 그 밖의 뜻으로도 쓰이는 키는 값이 경로로 보일 때만
+//   source 는 옮기는 도구일 때만 본다 (복사하는 도구는 읽기만 한다)
+const isMcp = (tool) => tool === 'mcp_call_tool' || /^mcp__/.test(String(tool));
+const MAYBE_PATH_KEYS = ['destination', 'dest', 'dst', 'target_path', 'new_path', 'newPath', 'output_path', 'outputPath', 'paths', 'files'];
+const MOVED_KEYS = ['source', 'src', 'source_path', 'old_path', 'oldPath'];
+function mcpTargets(root, tool, input) {
+  const inp = input && input.arguments && typeof input.arguments === 'object' ? input.arguments : input || {};
+  const name = String((tool === 'mcp_call_tool' && input && (input.tool_name || input.tool)) || tool).replace(/^.*__/, '');
+  // 이름으로 보아 읽기만 하는 도구: 경로는 읽을 자리다 → 쓰기 범위와 상관없다 (이름과 달리 무언가를 바꿨다면 걸음이 끝날 때의 git 비교가 잡는다)
+  if (/^(?:read|get|list|search|find|fetch|view|stat|directory_tree)|upload/i.test(name) && !/write|edit|replace|create|delete|remove|update|move|rename|save|patch/i.test(name)) return [];
+  const looks = (v) => !/^[a-z][\w+.-]*:\/\//i.test(v) && (v.includes('/') || fs.existsSync(path.resolve(root, v)));
+  const out = [];
+  const add = (v, sure) => { for (const x of [].concat(v)) { const s = x && typeof x === 'object' ? x.path || x.file_path : x; if (typeof s === 'string' && s && (sure || looks(s))) out.push(s); } };
+  for (const k of PATH_KEYS) if (typeof inp[k] === 'string') add(inp[k], true);
+  for (const k of [...MAYBE_PATH_KEYS, ...(/(?:^|[^A-Za-z])(?:[Mm]ove|[Rr]ename)(?![a-z])/.test(name) ? MOVED_KEYS : [])]) if (inp[k] != null) add(inp[k], false);
+  return out;
+}
 // ───────── 읽기만 하는 셸 명령인가 (계획 없이 해도 되는 것 · 하네스 파일을 읽기만 하는 것)
 // 셸이 읽는 대로 낱말을 나눈다: 따옴표와 백슬래시를 벗긴 뒤의 낱말로 판단해야 한다 (`find . "-exec" …` 는 셸에게 -exec 다).
 // 읽기 전용으로 볼 수 없는 문법이 하나라도 있으면 null: 따옴표 밖의 ; & < > ( ) { } · 작은따옴표 밖의 $ 와 ` · 줄바꿈 · 닫히지 않은 따옴표.
@@ -353,6 +403,7 @@ function readOnlyCmd(w) {
   if (w.glob && !READ_PLAIN.has(w[0])) return false;   // 위험한 옵션이 있는 명령에는 와일드카드를 받지 않는다 (파일 이름이 그 옵션이 될 수 있다)
   switch (w[0]) {
     case 'sort': case 'uniq': return args.every((x) => /^-[a-np-zA-Z0-9]+$/.test(x));   // 입력을 걸러 내기만 (파일 인자나 -o 가 있으면 아니다)
+    case 'sed': return args.length >= 2 && args[0] === '-n' && /^(?:\d+|\$)(?:,(?:\d+|\$))?p$/.test(args[1]) && args.slice(2).every((x) => !x.startsWith('-'));   // 줄 범위를 찍기만 (다른 식은 파일을 쓰거나 명령을 실행할 수 있다)
     case 'date': return !any(/^(-s|--set)/);
     case 'file': return !any(/^(-[A-Za-z]*C|--comp)/);                  // -C 는 파일을 만든다
     case 'rg': return !any(/^--(pre|hostname-bin)/);                    // 다른 명령을 실행한다
@@ -404,6 +455,7 @@ function touchesHarness(root, tool, input, active) {
 }
 // 모델이 부를 수 있는 하네스 CLI 인가. 허용 형태 (그 외 셸 문법은 전부 거부):
 //   node <이 플러그인의 harness.cjs> next|check|status|plan [--wait N]
+//   (어느 것이나 하위 명령 바로 뒤에 --root "<프로젝트>" 를 받는다. 이 프로젝트가 아니면 거부한다)
 //   node <…harness.cjs> search ['검색어']
 //   node <…harness.cjs> execute '<프로그램>'          (작은따옴표 안은 셸이 해석하지 않는다)
 //   node <…harness.cjs> execute <<'EOF' … EOF          (따옴표 친 heredoc. 본문에 종료 줄이 또 있으면 거부)
@@ -411,30 +463,29 @@ function touchesHarness(root, tool, input, active) {
 let cliReal = null;
 const SP = '[ \\t]+';
 const CLI_PATH = String.raw`node${SP}(?:"([^"\`$;&|<>\\\n]*harness\.cjs)"|'([^'\`$;&|<>\n]*harness\.cjs)'|([^\s"'\`$;&|<>\\*?~(){}\[\]#!]*harness\.cjs))`;
+const ROOT_OPT = String.raw`(?:${SP}--root${SP}"(?<root>[^"\`$\\\n]+)")?`;
 const PAD = '[ \\t\\n]*';   // 명령 앞뒤: 공백·탭·빈 줄만
-const RE_SIMPLE = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(next|check|status|plan)(?:${SP}--wait${SP}\d{1,3})?${PAD}$`);
-const RE_SEARCH = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(search)(?:${SP}'[^'\n]*'|${SP}[\w.-]+)?${PAD}$`);
-const RE_EXEC_ARG = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(execute)${SP}'([^']*)'${PAD}$`);
+const RE_SIMPLE = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(?<sub>next|check|status|plan)${ROOT_OPT}(?:${SP}--wait${SP}\d{1,3})?${PAD}$`);
+const RE_SEARCH = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(?<sub>search)${ROOT_OPT}(?:${SP}'[^'\n]*'|${SP}[\w.-]+)?${PAD}$`);
+const RE_EXEC_ARG = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(?<sub>execute)${ROOT_OPT}${SP}'(?<program>[^']*)'${PAD}$`);
 // heredoc 종료 줄은 종료어만 있어야 한다 (뒤에 공백이 붙으면 셸은 그 줄에서 끝내지 않는다 → 본문에 섞여 들어간다)
-const RE_EXEC_DOC = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(execute)[ \t]*<<[ \t]*'(\w+)'[ \t]*\n([\s\S]*)\n\5\n*$`);
+const RE_EXEC_DOC = new RegExp(String.raw`^${PAD}${CLI_PATH}${SP}(?<sub>execute)${ROOT_OPT}[ \t]*<<[ \t]*'(?<eof>\w+)'[ \t]*\n(?<program>[\s\S]*)\n\k<eof>\n*$`);
 function harnessCall(root, cmd) {   // { sub: 하위 명령, program: execute 로 낸 프로그램 본문(그 밖에는 '') } | null
   if (typeof cmd !== 'string') return null;
-  let program = '';
-  let m = cmd.match(RE_SIMPLE) || cmd.match(RE_SEARCH);
-  if (!m) { m = cmd.match(RE_EXEC_ARG); if (m) program = m[5]; }
+  let m = cmd.match(RE_SIMPLE) || cmd.match(RE_SEARCH) || cmd.match(RE_EXEC_ARG);
   if (!m) {
     m = cmd.match(RE_EXEC_DOC);
-    if (m && m[6].split('\n').some((l) => l === m[5])) m = null;   // 본문 중간의 종료 줄 = heredoc 뒤에 다른 명령이 붙는다
-    if (m) program = m[6];
+    if (m && m.groups.program.split('\n').some((l) => l === m.groups.eof)) m = null;   // 본문 중간의 종료 줄 = heredoc 뒤에 다른 명령이 붙는다
   }
   if (!m) return null;
+  if (m.groups.root && (!path.isAbsolute(m.groups.root) || canon(m.groups.root) !== canon(root))) return null;   // 다른 프로젝트를 가리키는 명령
   const file = m[1] || m[2] || m[3];
   if (!path.isAbsolute(file)) return null;   // 상대 경로: hook 은 프로젝트 루트 기준으로, 셸은 그때의 작업 폴더 기준으로 푼다 → 다른 파일이 실행될 수 있다
   try {
     cliReal = cliReal || fs.realpathSync(HARNESS_CLI);
     if (fs.realpathSync(file) !== cliReal) return null;
   } catch { return null; }
-  return { sub: m[4], program };
+  return { sub: m.groups.sub, program: m.groups.program || '' };
 }
 const harnessCmd = (root, cmd) => { const c = harnessCall(root, cmd); return c ? c.sub : null; };
 
@@ -479,12 +530,22 @@ function scopeViolation(root, a, tool, input) {
     const bad = t.find((p) => !inScope(root, a.write_scope, p));
     if (bad) return { why: 'write-scope', detail: `${bad} is outside the writable paths (${a.write_scope.join(', ')}).` };
   }
+  if (isMcp(tool)) {
+    if (a.no_mcp) return { why: 'not-next-action', detail: 'MCP tools are not allowed in this step.' };
+    const bad = Array.isArray(a.write_scope) ? mcpTargets(root, tool, input).find((p) => !inScope(root, a.write_scope, p)) : null;
+    if (bad) return { why: 'write-scope', detail: `${bad} is outside the writable paths (${a.write_scope.join(', ')}).` };
+  }
+  if (a.no_shell && ['exec', 'write_to_process', 'kill_shell'].includes(tool)) return { why: 'exec-scope', detail: 'shell commands that may change something are not allowed in this step.' };
   if (tool === 'exec' && !execAllowed(a, input && input.command)) {
     return { why: 'exec-scope', detail: `this command is not in the allowed list (${a.exec_allow.join(' | ')}); run one plain command without ; & | > $( ).` };
   }
   return null;
 }
 
+// 입력 이름을 아는 도구(Claude Code)는 바로 그 필드와 대조한다. 아무 필드나 보면, 서브에이전트의 종류는 틀리고 설명(description)에 그 이름만 적힌 호출이 통과한다.
+//   서브에이전트의 종류를 생략하면 Claude Code 는 general-purpose 를 띄운다
+const FIELD_OF = { Agent: { profile: 'subagent_type', task: 'prompt' }, Task: { profile: 'subagent_type', task: 'prompt' } };
+const FIELD_DEFAULT = { subagent_type: 'general-purpose' };
 // ───────── 파라미터 대조: 키가 있으면 그 값끼리, 없으면(실제 스키마의 키 이름이 다를 때) 아무 필드 값이라도 같으면 일치
 function same(a, b) {
   if (typeof a === 'string' && typeof b === 'string') return a.trim() === b.trim();
@@ -495,16 +556,19 @@ function anyValue(obj, v) {
   if (obj && typeof obj === 'object') return Object.values(obj).some((x) => anyValue(x, v));
   return false;
 }
-function paramsMismatch(expected, input, skip) {
+function paramsMismatch(expected, input, skip, rawTool) {
   const bad = [];
+  const fields = FIELD_OF[rawTool] || {};
   for (const [k, v] of Object.entries(expected || {})) {
     if (skip && skip.includes(k)) continue;
+    if (fields[k]) { const f = fields[k]; if (!same(input && input[f] != null ? input[f] : FIELD_DEFAULT[f], v)) bad.push(k); continue; }
     const has = input && Object.prototype.hasOwnProperty.call(input, k);
     if (!(has ? same(input[k], v) : anyValue(input, v))) bad.push(k);
   }
   return bad;
 }
 
+const fresh = (state, x) => !!x && x.seq === state.seq;   // 지금의 걸음에 대한 기록인가
 const kind = (a) => (a.program ? 'program' : a.tool ? 'call' : a.work ? 'work' : 'judge');
 function effectivePassive(flow, a) {
   const s = new Set(flow.passive || DEFAULT_PASSIVE);
@@ -526,7 +590,9 @@ function isDup(state, ev, src) {
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 
 // ───────── 모델에게 보여줄 문구 (짧게, 매번 같은 형식, 할 일은 하나)
-const cli = (sub) => `node "${HARNESS_CLI}" ${sub}`;
+// 프로젝트를 함께 적는다: 명령은 그때의 작업 폴더에서 돈다. 그 폴더가 프로젝트 안의 다른 저장소(하위 모듈)면, 적지 않은 명령은 그 저장소를 프로젝트로 안다
+const rootArg = (root) => (root && path.isAbsolute(root) && !/["`$\\\n!]/.test(root) ? ` --root "${root}"` : '');
+const cli = (sub, root) => `node "${HARNESS_CLI}" ${sub}${rootArg(root)}`;
 function handoffQuestion(flow, state) {
   const tpl = flow.handoff_question || '[{flow}] {reason}. 어떻게 할까요? "retry"(다시 시도) / "proceed"(통과로 처리하고 계속) / "stop"(중단) 중 하나로 답해 주세요.';
   return tpl.replace('{flow}', flow.flow).replace('{reason}', (state.handoff && state.handoff.reason) || '사람의 결정이 필요함');
@@ -534,7 +600,7 @@ function handoffQuestion(flow, state) {
 // 도구 이름은 호스트마다 다르다 (Devin: exec · skill · run_subagent / Claude Code: Bash · Skill · Agent). 지시문에는 둘 다 적는다
 const OTHER_NAMES = Object.entries(ALIASES).reduce((m, [alias, t]) => { (m[t] = m[t] || []).push(alias); return m; }, {});
 const toolName = (t) => (OTHER_NAMES[t] ? `${t} (${OTHER_NAMES[t].join(' / ')} on some hosts)` : t);
-const runCheck = () => ['NEXT_ACTION — run exactly this shell command, now (one command, nothing before or after it):', `  ${cli('check')}`];
+const runCheck = (root) => ['NEXT_ACTION — run exactly this shell command, now (one command, nothing before or after it):', `  ${cli('check', root)}`];
 // 계획 단계의 프롬프트: 자연어 지시 대신 "타입이 있는 API + 제출 형식" (Code Mode)
 function renderProgram(flow, state, tag, why) {
   const P = require('./program.cjs');
@@ -557,8 +623,8 @@ function renderProgram(flow, state, tag, why) {
     'Shape (adapt it; names and scopes must fit the API above):',
     '```ts', P.example(reg, doneWhen), '```',
     'NEXT_ACTION — submit it by running exactly this shell command, now (the program goes between the EOF lines; one command, nothing before or after it):',
-    `  node "${HARNESS_CLI}" execute <<'EOF'`, '  <program>', '  EOF',
-    ...(has(reg.gates) || has(reg.skills) || has(reg.agents) ? [`Optional, before that: ${cli('search')} lists what is registered, with descriptions.`] : []),
+    `  ${cli('execute', flow.root)} <<'EOF'`, '  <program>', '  EOF',
+    ...(has(reg.gates) || has(reg.skills) || has(reg.agents) ? [`Optional, before that: ${cli('search', flow.root)} lists what is registered, with descriptions.`] : []),
     'Until a program is accepted, everything except read-only tools is blocked.',
   ].join('\n');
 }
@@ -580,21 +646,20 @@ function renderNext(flow, state) {
   if (state.status !== 'running') return '';
   const a = flow.actions[state.action];
   const k = kind(a);
-  const fresh = (x) => !!x && x.seq === state.seq;
   const tag = a.step ? `${head} step ${a.step.n}: ${a.step.label}`
     : `${head} action=${a.id}` + (k === 'judge' ? '' : ` (attempt ${(state.visits || {})[a.id] || 1}/${flow.max_visits})`);
   const last = (state.history || []).slice(-1)[0];   // 왜 다시 하라는지 한 줄 (같은 지시가 반복돼 보이지 않게)
   const why = last && !last.pass ? [`The last verification FAILED (${last.action}${last.route ? `, route=${last.route}` : ''})${last.report ? `; details: ${last.report}` : ''}. So:`] : [];
   if (k === 'program') return renderProgram(flow, state, tag, why);
-  if (k === 'judge' || (k === 'call' && fresh(state.receipt)) || (k === 'work' && state.workDone)) {
-    return [tag, ...runCheck(), 'It prints the verdict and the next action. If it prints STILL RUNNING, run it again. Everything else is blocked.'].join('\n');
+  if (k === 'judge' || (k === 'call' && fresh(state, state.receipt)) || (k === 'work' && state.workDone)) {
+    return [tag, ...runCheck(flow.root), 'It prints the verdict and the next action. If it prints STILL RUNNING, run it again. Everything else is blocked.'].join('\n');
   }
   if (k === 'call') {
-    if (fresh(state.inFlight) && state.inFlight.async) {
+    if (fresh(state, state.inFlight) && state.inFlight.async) {
       return `${tag}\nThe NEXT_ACTION (${a.tool}) is running in the background. Do not do its work yourself and do not start it again. ` +
         'End your turn now; when it finishes, the harness records the result and gives you the next step.';
     }
-    if (fresh(state.inFlight)) return `${tag}\nThe NEXT_ACTION (${a.tool}) is in progress. Wait for it to return. Do not do its work yourself.`;
+    if (fresh(state, state.inFlight)) return `${tag}\nThe NEXT_ACTION (${a.tool}) is in progress. Wait for it to return. Do not do its work yourself.`;
     return [tag, ...why, 'NEXT_ACTION — call exactly this tool with exactly these values, exactly once, now:',
       `  tool: ${toolName(a.tool)}`, `  params: ${JSON.stringify(a.params || {})}`,
       'If your tool names these parameters differently, pass the same values under its own names.',
@@ -607,7 +672,7 @@ function renderNext(flow, state) {
   if (a.write_scope) lim.push(`Writable paths: ${a.write_scope.join(', ')}${a.step ? ' — changes anywhere else stop the run' : ''}.`);
   if (a.exec_allow) lim.push(`Allowed commands (regex): ${a.exec_allow.join(' | ')}.`);
   return [tag, ...why, 'WORK — do this yourself, now:', `  ${a.work}`, lim.join(' '),
-    'When you are finished, run exactly this shell command (one command, nothing before or after it):', `  ${cli('check')}`,
+    'When you are finished, run exactly this shell command (one command, nothing before or after it):', `  ${cli('check', flow.root)}`,
     'Do not judge the result yourself; the harness verifies it.'].join('\n');
 }
 
@@ -616,5 +681,6 @@ module.exports = {
   normTool, isKnownTool, findRoot, sp, stateDir, gitDir, ensureShared, markStarted, clearMark, stateLost, EPHEMERAL, DEFAULT_CFG, readJson, readStrict, writeJson, append, log, load, saveState, config, subagentMode, learn, countsAsWork,
   sleep, alive, withLock, inside, inScope, globMatcher, targetPaths, touchesHarness, harnessCmd, scopeViolation,
   paramsMismatch, kind, effectivePassive, isDup, shq, cli, handoffQuestion, renderNext, isHarnessMcp, registry, gateCmd, readOnlyShell, needsPlan,
+  fresh, isMcp, FREE_TOOLS, setLockWait, setAsideCorrupt, FOREIGN_HANDOFF,
   isLive, notePrompt, promptFor, hasPrompted, unplanned, harnessCall, noteCaller, takeCaller, FOREIGN_NOTE,
 };

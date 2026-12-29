@@ -3,6 +3,7 @@
 // 판정은 hook·CLI 와 분리된 프로세스로 돈다 → hook 타임아웃(1분)·exec 백그라운드 전환과 무관하고, 같은 판정이 두 번 돌지 않는다.
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { spawn, spawnSync } = require('child_process');
 const L = require('./lib.cjs');
 const F = require('./flow.cjs');
@@ -110,6 +111,13 @@ function ensureJudge(root, state) {
   return launch(root, state, (j.respawns || 0) + 1);
 }
 
+// 게이트 이름 → 리포트 파일 이름. 글자(한글 포함)와 숫자는 그대로 두고, 파일 이름에 쓸 수 없는 글자를 바꿨거나 이름이 길어 잘랐으면 원래 이름의 해시를 붙인다
+//   (다른 게이트가 같은 파일에 쓰면, 두 결과를 함께 쓰는 프로그램이 앞의 리포트를 잃는다)
+function reportName(gate) {
+  const raw = String(gate);
+  const safe = raw.replace(/[^\p{L}\p{N}_.-]/gu, '_').slice(0, 60);
+  return safe === raw ? raw : `${safe}-${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 8)}`;
+}
 // 분리된 판정 프로세스 본체: `harness.cjs _judge <run>:<seq>`
 function runJudge(root, key) {
   const [run, seqStr] = String(key).split(':');
@@ -125,7 +133,7 @@ function runJudge(root, key) {
   if (!c || !flow) return;
   const a = flow.actions[c.s.action];
   if (!a || !a.check) return;
-  const name = a.step ? String(a.step.name).replace(/[^\w.-]/g, '_') : a.id;   // 프로그램의 걸음이면 게이트 이름으로 (프로그램이 r.report 로 이 경로를 받는다)
+  const name = a.step ? reportName(a.step.name) : a.id;   // 프로그램의 걸음이면 게이트 이름으로 (프로그램이 r.report 로 이 경로를 받는다)
   const rel = `${L.DIR}/reports/${name}.txt`;
   const file = path.join(root, rel);
   L.ensureShared(root);   // 판정 출력은 작업 트리 안에 둔다 (모델이 읽는다). 지워졌으면 무시 목록과 함께 다시 만든다
@@ -134,8 +142,10 @@ function runJudge(root, key) {
   const fd = fs.openSync(file, 'w');
   const t0 = Date.now();
   let timedOut = false, finished = false;
+  // 하네스가 자기 프로세스에게 프로젝트를 알려 주던 변수는 게이트에 넘기지 않는다 (게이트가 다른 폴더에서 하네스나 에이전트를 부르면 그것까지 이 프로젝트를 가리키게 된다)
+  const { STEP_HARNESS_ROOT: _root, ...gateEnv } = process.env;
   const child = spawn(SHELL, ['-c', a.check], { cwd: root, stdio: ['ignore', fd, fd], detached: true,   // 자체 프로세스 그룹 → 시간 초과 시 자식까지 정리
-    env: { ...process.env, STEP_HARNESS: '1', STEP_HARNESS_FLOW: flow.flow, STEP_HARNESS_ACTION: a.step ? String(a.step.name) : a.id } });
+    env: { ...gateEnv, STEP_HARNESS: '1', STEP_HARNESS_FLOW: flow.flow, STEP_HARNESS_ACTION: a.step ? String(a.step.name) : a.id } });
   const gate = child.pid ? procInfo(child.pid) : null;   // 그 명령의 시작 시각: 나중에 이 번호가 지금도 그 명령인지 확인하는 데 쓴다 (gateProc)
   L.writeJson(jfile(root), { ...c.j, pid: process.pid, gatePid: child.pid || null, gateStart: (gate && gate.start) || null });
   const timer = setTimeout(() => { timedOut = true; killGroup(child.pid); }, flow.check_timeout_sec * 1000);
@@ -212,7 +222,7 @@ function step(root, trigger) {
   if (state.status !== 'running') return state.status;
   const a = flow.actions[state.action];
   const k = L.kind(a);
-  const fresh = (x) => !!x && x.seq === state.seq;
+  const fresh = (x) => L.fresh(state, x);
   if (k === 'program') return 'need-program';   // 계획 단계: 모델이 프로그램을 내야 한다
   if (k === 'call') {
     if (!fresh(state.receipt)) return fresh(state.inFlight) ? 'in-flight' : 'need-action';
@@ -245,4 +255,4 @@ function settle(root, { trigger = 'auto', waitMs = 0 } = {}) {
   return 'pending';
 }
 
-module.exports = { readJudge, ensureJudge, runJudge, killJudge, killGroup, settle, SHELL, parseProc, parsePs, procInfo, judgeProc, gateProc };
+module.exports = { reportName, readJudge, ensureJudge, runJudge, killJudge, killGroup, settle, SHELL, parseProc, parsePs, procInfo, judgeProc, gateProc };

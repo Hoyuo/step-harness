@@ -13,6 +13,9 @@ const P = require('./program.cjs');
 const S = require('./steps.cjs');
 
 const argv = process.argv.slice(2);
+// --root "<프로젝트>": 어느 프로젝트의 명령인가 (하네스가 안내하는 명령에는 늘 들어 있다. 없으면 지금 폴더에서 찾는다). 다른 인자를 읽기 전에 떼어 낸다
+const rootAt = argv[1] === '--root' ? 1 : argv.indexOf('--root', 1);
+const givenRoot = rootAt > 0 && argv[rootAt + 1] ? path.resolve(argv.splice(rootAt, 2)[1]) : null;
 const cmd = argv[0];
 const VALUE_OPTS = ['--wait'];
 const pos = [];
@@ -27,7 +30,7 @@ for (let i = 1; i < argv.length; i++) {
 const has = (f) => argv.includes(f);
 const opt = (f, d) => { const i = argv.indexOf(f); return i >= 0 && argv[i + 1] != null ? argv[i + 1] : d; };
 const out = (s) => { if (s) { try { fs.writeSync(1, s + '\n'); } catch { /* 닫힌 파이프 */ } } };
-const root = L.findRoot(process.cwd());
+const root = givenRoot || L.findRoot(process.cwd());
 // 설정 파일을 읽을 수 없으면(문법 오류 등) 빈 설정으로 진행하지 않는다 — 게이트 · 완료 조건 · 쓰기 범위가 조용히 사라지기 때문이다.
 // 설정을 읽지 않는 명령(reset · status · 설치·진단)은 그대로 돈다. doctor 는 무엇이 틀렸는지 스스로 알려준다.
 if (cmd && !['reset', 'status', 'doctor', 'install', 'uninstall', 'probe', 'lint', '_judge'].includes(cmd)) {
@@ -38,6 +41,12 @@ if (cmd && !['reset', 'status', 'doctor', 'install', 'uninstall', 'probe', 'lint
   try { L.config(root); } catch (e) {
     if (!e || !e.configError) throw e;
     out(`[step-harness] ${e.message}. Nothing can proceed until that file is fixed. Tell the user; do not try to fix harness files yourself.`);
+    process.exit(1);
+  }
+}
+if (['next', 'check', 'status', 'plan', 'search', 'execute', 'start', 'resume'].includes(cmd)) {
+  try { L.load(root); } catch (e) {
+    out(`[step-harness] The harness state cannot be read (${e.message}). Nothing can proceed until the user discards that flow by typing "harness stop" (or \`harness.cjs reset\` in a terminal). Tell the user.`);
     process.exit(1);
   }
 }
@@ -226,8 +235,13 @@ switch (cmd) {
     break;
   }
   case 'reset': {
-    const { state } = L.load(root);
-    if (state) L.saveState(root, { ...state, status: 'stopped' });
+    let aside = false;
+    L.withLock(root, () => {
+      aside = L.setAsideCorrupt(root);   // 읽을 수 없는 상태 파일이 있어도 흐름은 버릴 수 있어야 한다
+      const { state } = L.load(root);
+      if (state) L.saveState(root, { ...state, status: 'stopped' });
+    });
+    if (aside) out('[step-harness] 읽을 수 없던 상태 파일은 <이름>.corrupt 로 옮겨 두었다.');
     L.clearMark(root);   // 실행 상태가 지워져 막혀 있던 경우도 여기서 풀린다
     J.killJudge(root);
     out('[step-harness] 중지됨. 진행 중이던 흐름은 끝났다.');

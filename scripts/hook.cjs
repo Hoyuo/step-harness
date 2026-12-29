@@ -17,7 +17,8 @@ const F = require('./flow.cjs');
 const J = require('./judge.cjs');
 const S = require('./steps.cjs');
 
-const fresh = (state, x) => !!x && x.seq === state.seq;
+const { fresh } = L;
+const { FOREIGN_NOTE } = L;
 const live = (flow, state) => !!(flow && state && (state.status === 'running' || state.status === 'handoff'));
 const isForeign = (state, ev) => !!(state.mainSession && ev.session_id && ev.session_id !== state.mainSession);
 
@@ -47,6 +48,30 @@ function announce(C) {
 }
 
 // ───────── PreToolUse
+// 모델은 한 응답에서 도구 호출 여러 개를 나란히 낼 수 있다. 그것들은 첫 차단의 안내를 보기 전에 정해진 것이다 → 잇따라 막힌 호출은 한 번으로 센다
+//   (hook 은 어느 호출들이 한 응답의 것인지 모른다. 안내를 읽고 다시 부르는 데에는 이보다 오래 걸린다)
+const BURST_MS = /^\d+$/.test(process.env.STEP_HARNESS_BURST_MS || '') ? Number(process.env.STEP_HARNESS_BURST_MS) : 1000;
+// 계획 먼저: 무언가를 바꾸려는 호출에서 이 세션의 계획 단계를 시작하고, 그 호출은 막는다. 과제(TASK)는 이 세션의 마지막 프롬프트다.
+//   락을 잡은 채로 부른다 (handle). 그래도 상태는 여기서 다시 읽는다: 락을 얻지 못한 채 도는 다른 프로세스(CLI)가 그 사이에 흐름을 시작했다면 그것을 덮어쓰지 않는다
+function planFirst(C, base) {
+  const { ev, root, tool } = C;
+  let res = null, cur = null;
+  L.withLock(root, () => {
+    cur = L.load(root);
+    if (live(cur.flow, cur.state) && !(L.unplanned(cur.flow, cur.state) && isForeign(cur.state, ev))) return;
+    if (live(cur.flow, cur.state)) L.log(root, { ev: 'fold', why: 'other-session-change', from: cur.state.mainSession || null });
+    res = F.startProgram(root, { task: L.promptFor(root, ev.session_id).prompt, session: ev.session_id, promptId: ev.prompt_id, lazy: true });
+    if (!res.error) { res.state.blockAt = Date.now(); L.saveState(root, res.state); }   // 같은 응답에서 나란히 낸 나머지 호출은 따로 세지 않는다 (BURST_MS)
+  });
+  if (!res) {   // 방금 시작된 흐름이 있다 → 그 흐름의 규칙대로
+    L.log(root, { ...base, decision: 'block', why: 'locked' });
+    return blockTool(C, `[step-harness] BLOCKED ${tool}: ` + (isForeign(cur.state, ev) ? FOREIGN_NOTE : `a flow has just started; only its NEXT_ACTION is allowed right now.\n${L.renderNext(cur.flow, cur.state)}`));
+  }
+  L.log(root, { ...base, decision: 'block', why: 'plan-first', started: !res.error });
+  if (res.error) return blockTool(C, `[step-harness] BLOCKED ${tool}: this project requires a plan before any change, but the plan step could not start: ${res.error}`);
+  return blockTool(C, `[step-harness] BLOCKED ${tool}: in this project nothing may be changed before a plan is accepted.\n${L.renderNext(res.flow, res.state)}`);
+}
+
 const CLI_FORM = 'the harness command must be written exactly as shown — one command, nothing before or after it (no cd, no pipe, no second line), and a heredoc must end with a line that is only EOF.';
 function preToolUse(C) {
   const { ev, root, tool, input } = C;
@@ -61,9 +86,10 @@ function preToolUse(C) {
 
   // 하네스 명령을 쓰긴 했는데 허용 형태가 아닌 경우(앞에 cd, 뒤에 다른 명령 …): 차단은 같고, 무엇이 틀렸는지를 알려준다
   const nearMiss = !cliSub && tool === 'exec' && /harness\.cjs["']?[ \t]+(next|check|status|plan|search|execute)\b/.test(String(input.command || ''));
-  if (!cliSub && L.touchesHarness(root, tool, input, active)) {
-    return deny('protected', `[step-harness] BLOCKED ${tool}: ` + (nearMiss ? CLI_FORM : `harness files (${L.DIR}/ and the plugin) are read-only for you.`) + (active ? `\n${L.renderNext(flow, state)}` : ''));
-  }
+  // 하네스 파일을 고치려는 호출. 흐름이 진행 중이면 아래에서, 다른 막힌 호출과 똑같이 횟수를 세며 막는다 (세지 않으면 같은 호출을 끝없이 반복할 수 있다)
+  const guarded = !cliSub && L.touchesHarness(root, tool, input, active);
+  const guardMsg = nearMiss ? CLI_FORM : `harness files (${L.DIR}/ and the plugin) are read-only for you. To read a report, use the read tool or a plain cat / head / tail / grep.`;
+  if (guarded && !active) return deny('protected', `[step-harness] BLOCKED ${tool}: ${guardMsg}`);
   const sub = cliSub || (L.isHarnessMcp(tool) ? String(tool).replace(/^.*__/, '') : null);   // 하네스 명령 (셸의 CLI 또는 MCP 도구)
   // 하네스 명령(plan · execute)은 계획 단계를 스스로 시작한다. 명령은 어느 세션이 불렀는지 모른다 → 통과시키기 직전에 여기서 남겨 둔다 (그 계획 단계는 부른 세션의 것이 된다).
   //   그 명령만 읽을 수 있게 명령의 내용(하위 명령 + 프로그램 본문)으로 구분해 남기고, 명령이 한 번 읽고 지운다 (lib.cjs noteCaller · harness.cjs caller)
@@ -72,29 +98,11 @@ function preToolUse(C) {
     const code = cliCall ? cliCall.program : input.code != null ? input.code : (input.arguments && input.arguments.code);   // MCP 도구는 프로그램을 code 로 받는다
     L.noteCaller(root, sub, sub === 'execute' ? String(code || '') : '', ev);
   };
-  // 계획 먼저: 무언가를 바꾸려는 호출에서 이 세션의 계획 단계를 시작하고, 그 호출은 막는다. 과제(TASK)는 이 세션의 마지막 프롬프트다.
-  //   확인과 시작을 한 락 안에서 한다: 그 사이에 다른 호출이 흐름을 시작했다면(같은 턴에 나란히 낸 execute · 다른 세션) 그것을 덮어쓰지 않는다
-  const planFirst = () => {
-    let res = null, cur = null;
-    L.withLock(root, () => {
-      cur = L.load(root);
-      if (live(cur.flow, cur.state) && !(L.unplanned(cur.flow, cur.state) && isForeign(cur.state, ev))) return;
-      if (live(cur.flow, cur.state)) L.log(root, { ev: 'fold', why: 'other-session-change', from: cur.state.mainSession || null });
-      res = F.startProgram(root, { task: L.promptFor(root, ev.session_id).prompt, session: ev.session_id, promptId: ev.prompt_id, lazy: true });
-    });
-    if (!res) {   // 방금 시작된 흐름이 있다 → 그 흐름의 규칙대로
-      L.log(root, { ...base, decision: 'block', why: 'locked' });
-      return blockTool(C, `[step-harness] BLOCKED ${tool}: ` + (isForeign(cur.state, ev) ? FOREIGN_NOTE : `a flow has just started; only its NEXT_ACTION is allowed right now.\n${L.renderNext(cur.flow, cur.state)}`));
-    }
-    L.log(root, { ...base, decision: 'block', why: 'plan-first', started: !res.error });
-    if (res.error) return blockTool(C, `[step-harness] BLOCKED ${tool}: this project requires a plan before any change, but the plan step could not start: ${res.error}`);
-    return blockTool(C, `[step-harness] BLOCKED ${tool}: in this project nothing may be changed before a plan is accepted.\n${L.renderNext(res.flow, res.state)}`);
-  };
   if (!active) {
     // 흐름이 없을 때는 읽고 답하는 것만 자유다. 무언가를 바꾸려는 첫 호출에서 계획 단계를 시작한다
     if (sub) return noteCaller();
     if (L.config(root).plan !== 'always' || !L.needsPlan(root, tool, input)) return;
-    return planFirst();
+    return planFirst(C, base);
   }
 
   let dirty = false;
@@ -122,6 +130,13 @@ function preToolUse(C) {
   if (L.isHarnessMcp(tool)) return pass('harness-mcp');   // search · execute · check — 상태에 맞지 않는 호출은 CLI 가 거절한다
   const passiveBase = new Set(flow.passive || L.DEFAULT_PASSIVE);
 
+  // 사람의 결정을 기다리는 흐름도 진행 중인 흐름이다: 그것을 시작하지 않은 세션은 답하거나(retry · proceed · stop) 이어받을(harness continue) 때까지 읽기만 할 수 있다.
+  //   서브에이전트의 호출이 다른 session_id 로 오는 호스트에서는 프롬프트를 보낸 적이 있는 세션만 다른 세션으로 친다 (아래 others 와 같은 이유)
+  if (state.status === 'handoff' && foreign && (L.subagentMode(root) !== 'foreign' || L.hasPrompted(root, ev.session_id))) {
+    save();
+    if (!guarded && (passiveBase.has(tool) || readOnly || !L.needsPlan(root, tool, input))) return allow('handoff-foreign');
+    return deny('locked', `[step-harness] BLOCKED ${tool}: ${L.FOREIGN_HANDOFF}`);
+  }
   if (state.status === 'handoff') {   // 사람 차례. handoff 가 난 그 턴에는 읽기 외 금지 (넘기는 척하고 계속 고치는 것 방지)
     const sameTurn = !ev.prompt_id || ev.prompt_id === state.handoff.promptId;
     save();
@@ -129,6 +144,7 @@ function preToolUse(C) {
       endTurn(C, L.handoffQuestion(flow, state));
       return deny('handoff', `[step-harness] BLOCKED ${tool}: the flow is paused for a human decision.\n${L.renderNext(flow, state)}`);
     }
+    if (guarded) return deny('protected', `[step-harness] BLOCKED ${tool}: ${guardMsg}`);
     return allow('handoff');
   }
 
@@ -142,7 +158,11 @@ function preToolUse(C) {
   }
 
   const block = (why, detail, worker, redo) => {
-    if (!dup) { state.lastEvent.allowed = false; state.blocks = (state.blocks || 0) + 1; state.blocksAll = (state.blocksAll || 0) + 1; }
+    if (!dup) {
+      const burst = Date.now() - (state.blockAt || 0) < BURST_MS;
+      state.lastEvent.allowed = false;
+      if (!burst) { state.blockAt = Date.now(); state.blocks = (state.blocks || 0) + 1; state.blocksAll = (state.blocksAll || 0) + 1; }
+    }
     // 막힌 호출만 반복 → 토큰을 태우지 말고 사람에게. 연달아 막힌 횟수(blocks: 범위 안의 호출이 통과하면 다시 센다)가 한도를 넘거나,
     //   통과하는 호출을 사이에 끼워 가며 계속 막히는 경우를 위해 그 걸음에서 막힌 횟수의 합(blocksAll)이 한도의 4배를 넘으면 넘긴다
     const allMax = flow.max_blocks * 4;
@@ -157,7 +177,15 @@ function preToolUse(C) {
     return deny(why, `[step-harness] BLOCKED ${tool}: ${detail}` + (worker ? ' Stay inside the allowed scope and continue your own task.'
       : `${redo ? '' : ' Do not retry it and do not work around it.'}\n${L.renderNext(flow, state)}`));
   };
-  const scoped = (why, worker) => {   // 범위(write_scope / exec_allow) 안에서만 허용
+  const passive = L.effectivePassive(flow, a);
+  const isWorker = foreign && inFlight && !state.inFlight.agentId;   // 작업자가 누구인지 알면(agent_id — 메인과 같은 세션으로 온다) 다른 세션은 작업자가 아니다
+  if (guarded) {
+    if (!foreign || isWorker) return block('protected', guardMsg, isWorker, nearMiss);
+    save();   // 다른 세션의 막힌 호출은 이 흐름의 횟수에 넣지 않는다
+    return deny('protected', `[step-harness] BLOCKED ${tool}: ${guardMsg}`);
+  }
+  const scoped = (why, worker) => {   // 범위(write_scope / exec_allow / 셸 · MCP 허용 여부) 안에서만 허용
+    if (worker && (readOnly || passive.has(tool))) return pass(why);   // 읽기는 제한과 상관없이 자유다
     const v = L.scopeViolation(root, a, tool, input);
     if (v) return block(v.why, v.detail, worker);
     state.blocks = 0;   // 막힌 호출만 연달아 반복하는 것을 센다 → 일이 진행되면 다시 센다
@@ -165,14 +193,14 @@ function preToolUse(C) {
   };
 
   if (foreign) {   // 메인이 아닌 세션 = 위임된 작업자(서브에이전트) 또는 같은 폴더의 다른 세션
-    if (inFlight && !state.inFlight.agentId) return scoped('worker', true);   // 작업자가 누구인지 알면(agent_id — 메인과 같은 세션으로 온다) 다른 세션은 작업자가 아니다
+    if (isWorker) return scoped('worker', true);
     if (passiveBase.has(tool) || readOnly) return pass('foreign-passive');
     if (others) {
       // 받아들여진 프로그램이 없는 계획 단계는 다른 세션을 막지 않는다: 계획이 필요 없는 호출은 흐름이 없을 때처럼 지나가고,
       //   무언가를 바꾸려는 호출은 (흐름이 없을 때와 똑같이) 이 세션의 계획 단계를 시작한다 — 앞의 것은 접힌다
       if (L.config(root).plan !== 'always' || !L.needsPlan(root, tool, input)) return pass('foreign-free');
       save();
-      return planFirst();
+      return planFirst(C, base);
     }
     save();   // 다른 세션의 막힌 호출은 이 흐름의 차단 횟수에 넣지 않는다 (남의 세션 때문에 이 흐름이 사람에게 넘어가지 않도록)
     return deny('locked', `[step-harness] BLOCKED ${tool}: ${FOREIGN_NOTE}`);
@@ -180,7 +208,7 @@ function preToolUse(C) {
 
   if (k === 'call') {
     if (tool === a.tool && !inFlight && !fresh(state, state.receipt)) {
-      const bad = L.paramsMismatch(a.params, input, a.rewrite);
+      const bad = L.paramsMismatch(a.params, input, a.rewrite, ev.tool_name);
       if (bad.length) return block('params', `params differ from the NEXT_ACTION (${bad.join(', ')}). Copy the params exactly.`);
       Object.assign(state, { inFlight: { seq: state.seq, since: new Date().toISOString(), tool }, blocks: 0, idle: 0 });
       if (a.rewrite) {   // 이 키들은 모델이 뭐라고 넘겼든 flow 의 값으로 덮어쓴다
@@ -196,22 +224,18 @@ function preToolUse(C) {
   } else if (k === 'work' && !state.workDone && (a.allow || []).includes(tool) && !readOnly) {
     state.idle = 0;
     return scoped('work', false);
-  } else if (k === 'work' && !state.workDone && a.call && tool === a.call.tool && !L.paramsMismatch(a.call.params, input, a.call.rewrite).length) {
+  } else if (k === 'work' && !state.workDone && a.call && tool === a.call.tool && !L.paramsMismatch(a.call.params, input, a.call.rewrite, ev.tool_name).length) {
     // 작업으로 바뀐 스킬 걸음(steps.cjs skillLoaded): 같은 스킬을 같은 인자로 다시 싣는 것은 허용한다 (본문이 대화에서 사라졌을 수 있다). "한 일"로 세지는 않는다
     return pass('skill-reload');
-  } else if (k === 'work' && !state.workDone && a.allow_mcp && (tool === 'mcp_call_tool' || /^mcp__/.test(tool))) {
-    // 작업 걸음의 MCP 도구: 무엇을 하는지는 알 수 없다. 입력에 파일 경로가 보이면 쓰기 범위만 지킨다
+  } else if (k === 'work' && !state.workDone && a.allow_mcp && L.isMcp(tool) && !passive.has(tool)) {
+    // 작업 걸음의 MCP 도구: 무엇을 하는지는 알 수 없다. 입력에 파일 경로가 보이면 쓰기 범위를 지킨다 (lib.cjs scopeViolation)
     state.idle = 0;
-    const t = L.targetPaths('write', input.arguments && typeof input.arguments === 'object' ? input.arguments : input);
-    const bad = t && Array.isArray(a.write_scope) ? t.find((p) => !L.inScope(root, a.write_scope, p)) : null;
-    if (bad) return block('write-scope', `${bad} is outside the writable paths (${a.write_scope.join(', ')}).`);
-    state.blocks = 0;
-    return pass('work-mcp');
+    return scoped('work-mcp', false);
   }
 
   // 읽기 도구 · 읽기만 하는 셸(그 액션이 셸을 명시적으로 금지하지 않았다면) · 계획 단계에서는 조사용으로 허용해 둔 도구(explore_tools)
   const explore = k === 'program' && [].concat(L.config(root).explore_tools || []).includes(tool);
-  if (L.effectivePassive(flow, a).has(tool) || (readOnly && !(a.deny || []).includes('exec')) || explore) {
+  if (passive.has(tool) || (readOnly && !(a.deny || []).includes('exec')) || explore) {
     if (!dup) state.idle = (state.idle || 0) + 1;
     if (state.idle > flow.max_idle_calls) return block('idle-limit', `too many read-only calls (${flow.max_idle_calls}) without doing the NEXT_ACTION.`);
     return pass('passive');
@@ -237,7 +261,7 @@ function postToolUse(C, failed, quiet) {
     const ok = !failed && r.success !== false && !r.error;
     const error = (failed ? ev.error : r.error) || null;
     // 위임 호출의 결과는 메인이 부른 그 호출의 것만 친다 (서브에이전트 안에서 같은 도구를 부른 것은 agent_id 가 붙어 온다)
-    if (k === 'call' && tool === a.tool && !ev.agent_id && fresh(state, state.inFlight) && !fresh(state, state.receipt) && !L.paramsMismatch(a.params, input, a.rewrite).length) {
+    if (k === 'call' && tool === a.tool && !ev.agent_id && fresh(state, state.inFlight) && !fresh(state, state.receipt) && !L.paramsMismatch(a.params, input, a.rewrite, ev.tool_name).length) {
       const worker = r.agentId || r.agent_id;
       const launched = ok && worker && (r.isAsync === true || r.status === 'async_launched');
       // 백그라운드로 뜬 위임: 도구는 작업자를 띄우자마자 돌아온다. 아직 아무 일도 하지 않았다 → 끝난 것으로 치지 않고, 그 작업자가 끝났다는 이벤트(SubagentStop)를 기다린다.
@@ -268,7 +292,7 @@ function postToolUse(C, failed, quiet) {
         sid: ev.session_id, pid: ev.prompt_id, input, error, output_tail: String(r.output || '').slice(-400) });
       L.log(root, { ev: ev.hook_event_name, tool, action: a.id, receipt: ok });
       got = true;
-    } else if (k === 'work' && !state.workDone && ok && ((a.allow || []).includes(tool) || (a.allow_mcp && (tool === 'mcp_call_tool' || /^mcp__/.test(tool)))) && L.countsAsWork(root, flow, a, tool, input)) {
+    } else if (k === 'work' && !state.workDone && ok && ((a.allow || []).includes(tool) || (a.allow_mcp && L.isMcp(tool))) && L.countsAsWork(root, flow, a, tool, input)) {
       const rc = fresh(state, state.receipt) ? state.receipt : { seq: state.seq, ok: true, tool: 'work', mutations: 0, at: new Date().toISOString() };
       rc.mutations += 1;
       state.receipt = rc;
@@ -313,16 +337,16 @@ function subagentStop(C, quiet) {
 // ───────── UserPromptSubmit
 const ANSWERS = [[/^(retry|재시도|다시|다시\s*해|다시\s*시도)$/i, 'retry'], [/^(proceed|진행|진행해|통과|넘어가)$/i, 'proceed'], [/^(stop|중단|그만|취소)$/i, 'stop']];
 const HUMAN_CMD = /^\/?(?:harness|하네스)\s+(stop|reset|중단|status|상태|continue|이어서)\s*$/i;
-const FOREIGN_NOTE = L.FOREIGN_NOTE;
 const promptOf = (ev) => String(ev.prompt || ev.user_prompt || '').trim();   // 호스트에 따라 필드 이름이 다르다
 // 사람이 채팅에 "harness stop" 이라고 썼다 → 진행 중인 흐름을 끝낸다. 설정을 읽지 않는다 (설정 파일이 깨져 있어도 흐름은 버릴 수 있어야 한다)
 function userStop(root) {
   let was = false;
   L.withLock(root, () => {
-    let cur;
-    try { cur = L.load(root); } catch { return; }
-    if (!live(cur.flow, cur.state)) return;
-    L.saveState(root, { ...cur.state, status: 'stopped' });
+    const aside = L.setAsideCorrupt(root);   // 상태 파일을 읽을 수 없으면 옆으로 치운다 (그 파일 때문에 버리는 명령까지 실패하면 풀 방법이 없다)
+    const { state } = L.load(root);
+    if (L.isLive(state)) L.saveState(root, { ...state, status: 'stopped' });
+    else if (!aside) return;
+    if (aside) L.clearMark(root);
     was = true;
   });
   if (was) { J.killJudge(root); L.log(root, { ev: 'user-stop' }); }
@@ -332,19 +356,19 @@ function userPromptSubmit(C) {
   const { ev, root } = C;
   const prompt = promptOf(ev);
   const word = prompt.replace(/^["'\s]+|["'\s.!~]+$/g, '');
+  // 사람용 명령: "harness stop" 은 상태 파일을 읽기 전에 듣는다 (읽을 수 없는 상태도 버릴 수 있어야 한다)
+  const cmd = prompt.match(HUMAN_CMD);
+  if (cmd && /stop|reset|중단/i.test(cmd[1])) {
+    userStop(root);
+    return ctxOut(C, '[step-harness] The user stopped the flow. Harness restrictions are lifted. Acknowledge in one sentence.');
+  }
   let { flow, state } = L.load(root);
   let active = live(flow, state);
   const wait = L.config(root).wait.prompt * 1000;
   const inject = () => { ({ flow, state } = L.load(root)); ctxOut(C, L.renderNext(flow, state)); };
 
-  // 사람용 명령: "harness stop" / "harness status"
-  const cmd = prompt.match(HUMAN_CMD);
-  if (cmd) {
+  if (cmd) {   // "harness status" / "harness continue"
     if (/status|상태/i.test(cmd[1])) return ctxOut(C, active ? L.renderNext(flow, state) : '[step-harness] No flow is active. Tell the user so.');
-    if (/stop|reset|중단/i.test(cmd[1])) {
-      userStop(root);
-      return ctxOut(C, '[step-harness] The user stopped the flow. Harness restrictions are lifted. Acknowledge in one sentence.');
-    }
     if (!active) return ctxOut(C, '[step-harness] No flow is active. Tell the user so.');   // "harness continue" — 아래에서 이 세션이 그 흐름을 이어받는다
   }
   const takeover = !!cmd && /continue|이어서/i.test(cmd[1]);
@@ -352,15 +376,26 @@ function userPromptSubmit(C) {
   //   접지 않으면, 멈춤 이벤트 없이 끝난 세션(터미널을 닫음 · Ctrl-C · 강제 종료)이 남긴 계획 단계 때문에 그 뒤의 모든 세션이 사람이 명령을 칠 때까지 읽기 전용이 된다.
   //   그 세션이 죽었는지 계획을 쓰는 중인지는 여기서 알 수 없다. 살아 있었다면: 그 세션이 내는 프로그램은 그 세션의 새 계획 단계로 받아들여진다
   //   (그때 다른 세션의 프로그램이 이미 받아들여져 돌고 있지 않다면 — harness.cjs execute). 즉 프로그램을 먼저 낸 세션이 그 흐름의 주인이 된다
-  if (active && !cmd && isForeign(state, ev) && L.unplanned(flow, state) && !/^<task-notification>/.test(prompt)) {
+  // 같은 세션의 새 프롬프트도 마찬가지다: 사용자가 계획 단계에서 턴을 끊으면(Esc) 멈춤 이벤트가 오지 않는다 → 접지 않으면 새 요청에 앞의 과제로 계획을 내라는 지시가 붙는다
+  if (active && !cmd && L.unplanned(flow, state) && !/^<task-notification>/.test(prompt)) {
     let did = false;
     L.withLock(root, () => { const c = L.load(root); if (L.unplanned(c.flow, c.state)) { L.saveState(root, { ...c.state, status: 'stopped' }); did = true; } });
-    if (did) L.log(root, { ev: 'fold', why: 'other-session-prompt', from: state.mainSession || null });
+    if (did) L.log(root, { ev: 'fold', why: isForeign(state, ev) ? 'other-session-prompt' : 'new-prompt', from: state.mainSession || null });
     ({ flow, state } = L.load(root));
     active = live(flow, state);
   }
   if (active && state.status === 'handoff') {
     const hit = ANSWERS.find(([re]) => re.test(word));
+    if (!hit && isForeign(state, ev)) {
+      if (!takeover) {   // 답이 아니다 → 이 세션은 읽기만 할 수 있다 (preToolUse). 이 프롬프트는 이 세션이 나중에 시작할 계획 단계의 과제다
+        if (/^<task-notification>/.test(prompt)) return;
+        try { L.notePrompt(root, ev, prompt); } catch { /* 기록 실패로 막지 않는다 */ }
+        return ctxOut(C, `[step-harness] flow=${flow.flow} (${state.handoff.reason}): ${L.FOREIGN_HANDOFF} If the user's message needs no changes, answer it.`);
+      }
+      L.withLock(root, () => { const s = L.load(root).state; if (s && s.status === 'handoff') L.saveState(root, { ...s, mainSession: ev.session_id }); });
+      L.log(root, { ev: 'takeover', from: state.mainSession });
+      return ctxOut(C, `[step-harness] This session has taken over flow=${flow.flow}, which is paused: ${state.handoff.reason}. Tell the user they can reply "retry", "proceed" or "stop".`);
+    }
     if (!hit && /^<task-notification>/.test(prompt)) {
       // 백그라운드 작업이 끝났다는 알림도 이 이벤트로 온다. 그것은 사람의 답이 아니다 → 이 턴도 "넘긴 그 턴"으로 친다 (읽기 외 금지가 이어진다)
       L.withLock(root, () => {
@@ -448,7 +483,7 @@ function userPromptSubmit(C) {
     // 규칙에 걸리지 않은 보통의 프롬프트: 읽고 답하는 것은 자유, 무언가를 바꾸려면 먼저 계획을 내야 한다는 것만 알린다 (흐름은 아직 시작하지 않는다)
     if (L.config(root).plan === 'always') {
       ctxOut(C, '[step-harness] This project is plan-first. You may read files and answer questions freely. To change anything (edit files, run commands that change something, ' +
-        `use skills or subagents) you must first submit a plan: run exactly \`${L.cli('plan')}\` — it prints the plan API and how to submit. Direct changes are blocked until a plan is accepted.`);
+        `use skills or subagents) you must first submit a plan: run exactly \`${L.cli('plan', root)}\` — it prints the plan API and how to submit. Direct changes are blocked until a plan is accepted.`);
     }
     return;
   }
@@ -598,14 +633,28 @@ function failClosed(C, e) {
   C.R.o = {};
   C.R.err = `[step-harness] hook error: ${msg}`;
   C.R.code = 1;
+  const corrupt = / is corrupt: /.test(msg);
+  if (corrupt && ['UserPromptSubmit', 'SessionStart'].includes(C.ev.hook_event_name)) {   // 사람이 풀 방법을 알 수 있게 전한다
+    const what = `[step-harness] The harness state cannot be read (${msg}). Nothing may be changed until the user discards that flow by typing "harness stop".`;
+    C.R.code = 0;
+    ctxOut(C, `${what}\nTell the user exactly that and stop.`);
+    if (!C.devin) C.R.o.systemMessage = what;
+    return;
+  }
   if (C.ev.hook_event_name !== 'PreToolUse') return;
   let alive = true;   // 상태를 읽지 못하면 살아 있다고 본다
   try { const { flow, state } = L.load(C.root); alive = live(flow, state); } catch { /* 그대로 true */ }
-  let isCli = false;
-  try { isCli = C.tool === 'exec' && !!L.harnessCmd(C.root, C.input.command); } catch { /* false */ }
-  if (alive && !L.DEFAULT_PASSIVE.includes(C.tool) && !isCli) {
-    blockTool(C, `[step-harness] BLOCKED ${C.tool}: internal harness error (${msg}). Do not continue. Tell the user to run: ${L.cli('reset')}`);
+  let planned = true;     // 계획 먼저인 프로젝트에서는 흐름이 없어도 바꾸는 호출을 그냥 통과시키지 않는다
+  try { planned = L.config(C.root).plan === 'always'; } catch { /* 그대로 true */ }
+  let readable = false;
+  try { readable = readOnlyCall(C); } catch { /* false */ }
+  if (e && e.lockBusy && C.tool === 'exec') {   // 누구의 흐름인지 확인하지 못했다 → 하네스 명령은 상태를 바꾸지 않는 것만 (다른 세션이 이 틈에 남의 걸음을 넘기지 못하도록)
+    const sub = L.harnessCmd(C.root, C.input.command);
+    if (sub) readable = sub === 'status' || sub === 'search';
   }
+  if (readable || !(alive || planned)) { C.R.code = 0; return; }   // 0 이 아닌 코드는 onFailure: "block" 으로 등록된 hook 에서 차단이 된다 → 읽기는 0 으로 끝낸다 (이유는 stderr 에 남는다)
+  if (e && e.lockBusy) return blockTool(C, `[step-harness] BLOCKED ${C.tool}: ${msg}. Nothing was changed. Make the same call again.`);
+  blockTool(C, `[step-harness] BLOCKED ${C.tool}: internal harness error (${msg}). Do not continue. Tell the user to type "harness stop", or to run: ${L.cli('reset', C.root)}`);
 }
 
 // 상태 폴더가 없는 프로젝트라도, 프롬프트가 플러그인 기본 규칙(예: "프로그램: …")에 맞으면 그 자리에서 시작한다
@@ -626,7 +675,7 @@ function engaged(root) {
 }
 // 설정 파일을 읽을 수 없다. 설정이 없는 것으로 치면 게이트 · 완료 조건 · 쓰기 범위가 조용히 사라진다 → 고칠 때까지 읽기 외의 호출을 막고 사람에게 알린다.
 //   (진행 중인 흐름을 버리려면 사람이 터미널에서 `harness.cjs reset` 을 쓴다. 그 명령은 설정을 읽지 않는다)
-const readOnlyCall = (C) => L.DEFAULT_PASSIVE.includes(C.tool) || C.tool === 'ask_user_question' ||
+const readOnlyCall = (C) => L.FREE_TOOLS.has(C.tool) ||
   (C.tool === 'exec' && (L.readOnlyShell(C.input.command) || !!L.harnessCmd(C.root, C.input.command)));
 function configBroken(C, e) {
   const { ev, root, tool } = C;
@@ -674,6 +723,7 @@ function handle(ev, env = process.env) {
   if (!engaged(root) && !optIn(ev)) return R;   // 이 프로젝트는 하네스를 쓰지 않는다
   const C = { ev, env, root, R, newProject: !fs.existsSync(path.join(root, L.DIR)), tool: L.normTool(ev.tool_name || ''), input: ev.tool_input || {}, devin: !!(env.DEVIN_PROJECT_DIR || env.DEVIN_PLUGIN_ROOT),
     src: env.STEP_HARNESS_HOOK ? `hook:${env.STEP_HARNESS_HOOK}` : 'plugin' };   // 어느 등록이 부른 hook 인가 (같은 이벤트가 두 등록에서 두 번 오는 경우의 판별용)
+  L.setLockWait(['PreToolUse', 'SessionStart', 'PermissionRequest'].includes(ev.hook_event_name) ? 3000 : 12000);   // hook 의 시간 제한(hooks.json) 안에서 끝나도록. 시간을 넘긴 PreToolUse 는 호출을 통과시킬 수 있다
   try {
     probe(C);
     if (L.stateLost(root)) { stateGone(C); return R; }
@@ -681,7 +731,7 @@ function handle(ev, env = process.env) {
     try { L.config(root); } catch (e) { if (!e || !e.configError) throw e; broken = e; }
     if (broken) { configBroken(C, broken); return R; }
     switch (ev.hook_event_name) {
-      case 'PreToolUse': L.withLock(root, () => preToolUse(C)); announce(C); break;
+      case 'PreToolUse': L.withLock(root, () => preToolUse(C), { strict: true }); announce(C); break;
       case 'PostToolUse': postToolUse(C, false); announce(C); break;
       case 'PostToolUseFailure': postToolUse(C, true); announce(C); break;   // Claude Code: 실패한 도구 호출은 PostToolUse 가 아니라 이 이벤트로 온다
       case 'SubagentStop': subagentStop(C); break;
@@ -696,9 +746,14 @@ function handle(ev, env = process.env) {
 }
 
 if (require.main === module) {
-  let ev = {};
-  try { ev = JSON.parse(fs.readFileSync(0, 'utf8') || '{}'); } catch { /* 빈 입력 */ }
-  const R = handle(ev);
+  let ev = null;
+  try { ev = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { /* 아래에서 */ }
+  let R;
+  if (ev && typeof ev === 'object') R = handle(ev);
+  else {   // 어떤 이벤트인지 읽지 못했다. 관여하는 프로젝트면 성공(= 통과)으로 끝내지 않는다 (Claude Code: PreToolUse 는 onFailure 로 막힌다)
+    const root = L.findRoot(process.env.DEVIN_PROJECT_DIR || process.env.CLAUDE_PROJECT_DIR);
+    R = engaged(root) ? { code: 1, o: {}, err: '[step-harness] hook error: the event on stdin is not valid JSON' } : { code: 0, o: {}, err: '' };
+  }
   try { if (Object.keys(R.o).length) fs.writeSync(1, JSON.stringify(R.o)); } catch { /* 닫힌 파이프 */ }
   try { if (R.err) fs.writeSync(2, R.err + '\n'); } catch { /* 닫힌 파이프 */ }
   process.exitCode = R.code;

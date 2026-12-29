@@ -189,7 +189,7 @@ function start(root, file, given = {}, opts = {}) {
   if (errors.length) return { error: 'flow errors:\n' + errors.join('\n') };
   const missing = (raw.args || []).filter((k) => !(k in given));
   if (missing.length) return { error: 'missing args: ' + missing.join(', ') };
-  const flow = compile(raw, given, new Set(opts.untrusted || []));
+  const flow = { ...compile(raw, given, new Set(opts.untrusted || [])), root };
   let state = { v: 3, run: crypto.randomBytes(4).toString('hex'), status: 'running', mode: opts.mode || 'session', action: null, seq: 0, steps: 0,
     visits: {}, receipt: null, inFlight: null, workDone: false, blocks: 0, idle: 0, stopBlocks: 0, history: [], handoff: null,
     mainSession: opts.session || null, lastPromptId: opts.promptId || null, startedAt: new Date().toISOString() };

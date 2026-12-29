@@ -76,7 +76,7 @@ function doctor(root, { has, out }) {
     if (!e || !e.configError) throw e;
     out(`⚠ ${e.message}`);
     out('  → 이 파일을 고칠 때까지 hook 은 읽기 외의 호출을 모두 막는다 (설정이 없는 것으로 치면 게이트 · 완료 조건 · 쓰기 범위가 조용히 사라지기 때문이다).');
-    out('    JSON 문법을 확인할 것: 마지막 항목 뒤의 쉼표, 따옴표, 괄호 짝. 진행 중인 흐름을 버리려면 `harness.cjs reset`.');
+    if (/not valid JSON/.test(e.message)) out('    JSON 문법을 확인할 것: 마지막 항목 뒤의 쉼표, 따옴표, 괄호 짝. 진행 중인 흐름을 버리려면 `harness.cjs reset`.');
     return;
   }
   out(`config: subagent_hooks=${cfg.subagent_hooks} (현재 동작: ${L.subagentMode(root)}) · wait=${JSON.stringify(cfg.wait)} · auto_approve_cli=${cfg.auto_approve_cli}`);
@@ -113,7 +113,7 @@ function doctor(root, { has, out }) {
   out(`  작업 걸음의 셸: ${cfg.work_shell === false ? '막음 (work_shell=false)' : Array.isArray(cfg.exec_allow) ? `허용 목록(exec_allow ${cfg.exec_allow.length}개)에 맞는 명령만` : '허용 — 걸음이 끝날 때 git 비교로 범위 밖 변경을 잡는다'}`);
   if (cfg.scope_check === false) out('  ⚠ scope_check=false → 걸음이 끝날 때 범위 밖 변경을 확인하지 않는다');
   else if (!sh('git rev-parse --show-toplevel >/dev/null 2>&1')) out('  ⚠ git 저장소가 아님 → 셸 명령으로 바꾼 범위 밖 파일은 확인할 수 없다 (hook 의 파일 도구 검사만 적용)');
-  out(`  MCP(선택): 플러그인의 .mcp.json 으로 등록된다. 호스트의 MCP 목록에 step-harness 가 없으면 이 서버를 직접 등록: node "${path.join(L.PLUGIN_DIR, 'scripts', 'mcp.cjs')}"`);
+  out(`  MCP(선택): 플러그인의 plugin.json(mcpServers)으로 등록된다. 호스트의 MCP 목록에 step-harness 가 없으면 이 서버를 직접 등록: node "${path.join(L.PLUGIN_DIR, 'scripts', 'mcp.cjs')}"`);
 
   const pf = L.sp(root, 'probe.jsonl');
   if (!fs.existsSync(pf)) return out('\nprobe 기록 없음 → `harness.cjs probe on` 후 안내된 프롬프트를 Devin 에서 실행.');
@@ -171,7 +171,7 @@ function doctor(root, { has, out }) {
   else out('    → 서브에이전트가 도구를 썼는지 알 수 없음 (probe 파일이 없음). 다시 실행.');
   if (verdict === 'foreign') out('    → foreign: 서브에이전트는 다른 session_id 로 보인다. 실행 중에도 메인의 직접 수정을 막을 수 있다 (가장 안전).');
   if (verdict === 'same') out('    → same: 서브에이전트 호출이 메인과 구분되지 않는다. 위임 실행 구간에는 메인의 호출도 통과한다 (서브에이전트는 foreground 로만 쓸 것).');
-  if (verdict === 'none') out('    → none: hook 이 서브에이전트 안에서는 돌지 않는다. hook 에 보이는 호출은 전부 메인 → 실행 중에도 메인의 직접 수정을 막는다. (서브에이전트의 쓰기 범위는 프로필 allowed-tools 로)');
+  if (verdict === 'none') out('    → none: hook 이 서브에이전트 안에서는 돌지 않는다. hook 에 보이는 호출은 전부 메인 → 실행 중에도 메인의 직접 수정을 막는다. (서브에이전트의 쓰기 범위는 프로필의 tools 로)');
   if (instant) out('    ⚠ 위임 호출의 PostToolUse 가 서브에이전트 작업보다 먼저 왔다 (background 실행). receipt 가 일찍 찍힌다 → foreground 로 실행되게 할 것.');
   if (verdict) {
     if (has('--apply')) {

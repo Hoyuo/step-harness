@@ -2,6 +2,7 @@
 # step-harness 시나리오 테스트 — 실제 hook stdin 과 실제 백그라운드 판정 프로세스로 전 경로를 검증한다.
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
+export STEP_HARNESS_BURST_MS=0   # 여기의 막힌 호출은 하나하나가 별개의 응답이다 (잇따라 온 호출을 한 번으로 세는 것은 [V] 에서 따로 본다)
 export HOOK="$HERE/scripts/hook.cjs"; CLI="$HERE/scripts/harness.cjs"
 pass=0; fail=0
 ok()  { pass=$((pass+1)); [ "${VERBOSE:-}" ] && echo "  ok   $1"; return 0; }
@@ -266,7 +267,7 @@ out=$(hook '{"hook_event_name":"PermissionRequest","session_id":"s1","tool_name"
 out=$(hook "$(ups s1 p2 'harness stop')"); is "사람이 'harness stop' → stopped" "$(st s.status)" stopped
 ws; hook "$(ups s1 p1 '코드 컴플리트 돌려줘')" >/dev/null; echo '{broken' > .step-harness/state.json
 expect "상태 파일 손상 → 수정 호출은 막는다(fail-closed)" 2 "$(pre s1 p1 edit "$EDIT_IN")"
-expect "상태 파일 손상이어도 read 는 막지 않음" 1 "$(pre s1 p1 read '{"file_path":"lib/a.dart"}')"
+expect "상태 파일 손상이어도 read 는 막지 않음 (0 이 아닌 코드는 onFailure: block 에서 차단이 된다)" 0 "$(pre s1 p1 read '{"file_path":"lib/a.dart"}')"
 E=$(mktemp -d); printf '%s' "$(pre s1 p1 edit "$EDIT_IN")" | DEVIN_PROJECT_DIR="$E" node "$HOOK" >/dev/null 2>&1
 is ".step-harness 가 없는 프로젝트는 건드리지 않음" "$?:$(ls -A "$E" | wc -l | tr -d ' ')" "0:0"
 ws; hook "$(ups s1 p1 '코드 컴플리트 돌려줘')" >/dev/null; hook "$(pre s1 p1 skill "$SK")" >/dev/null
@@ -457,11 +458,11 @@ assert.strictEqual(L.harnessCmd(L.PLUGIN_DIR, `node "${C}" check`), 'check');
 for (const [name, yes] of [['mcp__step-harness__execute', true], ['mcp__step_harness__check', true], ['mcp__step-harness__plan', true], ['mcp__plugin_step-harness_step-harness__search', true],
   ['mcp__step-harness-evil__execute', false], ['mcp__other__execute', false], ['mcp__step-harness__reset', false]]) assert.strictEqual(L.isHarnessMcp(name), yes, name);
 // 계획 없이 해도 되는 셸 명령: 읽기만 하는 명령과 그것을 | 로 이은 것. 모르는 명령·그 밖의 셸 문법은 "바꿀 수 있는 것"으로 본다
-for (const c of ['ls -la', 'git status', 'grep -rn "foo bar" src | head -20', 'cat a | sort | uniq -c', 'find . -name "*.ts"', 'find . -name \\*.md', 'git branch -a', 'git branch', 'git log --oneline -5', 'git diff --stat',
+for (const c of ['ls -la', 'sed -n 1,5p f', "sed -n '$p' a b", 'git status', 'grep -rn "foo bar" src | head -20', 'cat a | sort | uniq -c', 'find . -name "*.ts"', 'find . -name \\*.md', 'git branch -a', 'git branch', 'git log --oneline -5', 'git diff --stat',
   'rg foo', 'git remote -v', 'grep -o x f', "grep '$HOME' f", 'grep "a|b" f', "jq '.a | .b' x.json", 'file a.txt', 'date', 'ls *.js', 'cat docs/*.md | head -5', 'grep foo src/*.ts', "find . -name '*.ts'"])
   assert.strictEqual(L.readOnlyShell(c), true, c);
 for (const c of ['find . -delete', 'find . -exec rm {} +', 'rm -rf x', 'ls; rm x', 'cat a > b', 'echo $(rm x)', 'echo "$(rm x)"', 'echo `rm x`', 'git commit -m x', 'git branch new', 'npm test', 'sort -o out in', 'cd x && ls', 'ls || rm x',
-  'sed -n 1,5p f', 'git diff --output=x', 'rg --pre cat x', 'git remote add o u', 'tree -o f', 'tree --output f', 'uniq a b', '', 'ls\nrm x', 'git -C x status', 'cat a | tee b', 'cat a | sh', 'less -o x f', 'ls {a,b}', '(ls)', 'FOO=1 ls',
+  'sed 1,5p f', 'sed -n 1,5w f', 'sed -n s/a/b/w f', 'sed -n 1e f', 'sed -n 1p -i f', 'sed -i 1d f', 'git diff --output=x', 'rg --pre cat x', 'git remote add o u', 'tree -o f', 'tree --output f', 'uniq a b', '', 'ls\nrm x', 'git -C x status', 'cat a | tee b', 'cat a | sh', 'less -o x f', 'ls {a,b}', '(ls)', 'FOO=1 ls',
   'date -s 2020', 'grep "unterminated f', 'ls \\', undefined,
   // 따옴표·백슬래시로 감싼 옵션도 셸에게는 그 옵션이다. 줄여 쓴 옵션도 마찬가지다
   'tree -L 2', 'tree -R -L 1 d', 'find . *', 'git diff *', 'rg foo *', 'file *', 'find . "-exec" touch X {} +', 'find . -exe\\c touch X {} +', "find . '-delete'", 'git diff "--output=X"', 'git diff --outpu=X', 'rg "--pre=./p.sh" a f', 'rg --hostname-bin x a', 'file -C -m X', 'file "-C" -m X'])
@@ -561,7 +562,7 @@ expect "계획 전: 읽기만 하는 셸 허용" 0 "$(pre s1 p1 exec '{"command"
 expect "계획 전: 사용자에게 질문 허용" 0 "$(pre s1 p1 ask_user_question '{}')"
 is "읽기만으로는 흐름을 시작하지 않음" "$([ -f .step-harness/state.json ] && echo y || echo n)" n
 out=$(hook "$(pre s1 p1 exec '{"command":"npm test"}')"); has "계획 전: 무언가를 바꾸는 셸 차단 + 이유" "$out" 'nothing may be changed before a plan is accepted'
-has "차단 메시지에 과제(= 사용자의 프롬프트)" "$out" 'TASK: lib 에 버튼을 추가해줘'; has "차단 메시지에 계획 API" "$out" 'declare const h'; has "제출 방법 안내" "$out" "execute <<'EOF'"
+has "차단 메시지에 과제(= 사용자의 프롬프트)" "$out" 'TASK: lib 에 버튼을 추가해줘'; has "차단 메시지에 계획 API" "$out" 'declare const h'; has "제출 방법 안내 (프로젝트를 함께 적는다)" "$out" "\" <<'EOF'"; has "제출 명령" "$out" 'harness.cjs\" execute --root'
 is "바꾸려는 첫 호출에서 계획 단계 시작" "$(st s.action)" program; is "그렇게 시작된 흐름 표시" "$(st s.lazy)" true
 expect "계획 전: 수정 차단" 2 "$(pre s1 p1 edit "$EDIT_IN")"
 expect "계획 전: 스킬 차단" 2 "$(pre s1 p1 skill "$SKP")"; expect "계획 전: 서브에이전트 차단" 2 "$(pre s1 p1 run_subagent '{"profile":"fixer","task":"x"}')"
@@ -594,7 +595,7 @@ expect "explore_tools 에 넣은 도구는 계획 없이 허용" 0 "$(pre s1 p1 
 
 # 규칙으로 명시해서 시작한 흐름("프로그램: …"): 프롬프트에서 바로 계획 단계. 프로그램을 내기 전에는 멈출 수 없다
 pws; out=$(hook "$(ups s1 p1 '프로그램: 코드 컴플리트 통과시키기')"); has "규칙 → 계획 단계" "$out" 'TASK: 코드 컴플리트 통과시키기'
-has "프롬프트 = 타입 있는 API" "$out" 'declare const h'; has "제출 형식 안내" "$out" "execute <<'EOF'"
+has "프롬프트 = 타입 있는 API" "$out" 'declare const h'; has "제출 형식 안내" "$out" 'harness.cjs\" execute --root'
 expect "계획 단계: 직접 수정 차단" 2 "$(pre s1 p1 edit "$EDIT_IN")"; expect "계획 단계: 임의 명령 차단" 2 "$(pre s1 p1 exec '{"command":"bash gate.sh"}')"
 expect "계획 단계: 읽기 허용" 0 "$(pre s1 p1 read '{"file_path":"lib/a.dart"}')"; expect "계획 단계: search 허용" 0 "$(pre s1 p1 exec "$(chk search)")"
 expect "다른 MCP 도구는 차단" 2 "$(pre s1 p1 mcp__other__run '{}')"
@@ -790,7 +791,7 @@ R="$(mktemp -d)"; mkdir -p "$R/sub/lib" "$R/sub/.step-harness" "$R/other"; W="$R
 (cd "$R" && git init -q . && $GC add -A >/dev/null 2>&1 && $GC commit -qm init >/dev/null 2>&1)
 gstep 'echo x > ../other/leak.txt; echo y >> lib/a.txt'; is "하위 폴더 프로젝트: 폴더 밖 변경 → handoff" "$(st s.status)" handoff; has "사유에 폴더 밖 경로" "$(st s.handoff.reason)" '../other/leak.txt'
 
-echo "[H2] 다른 호스트의 hook 형식 (Claude Code: 도구 이름·환경변수가 다르고 prompt_id 가 없다)"
+echo "[H2] 다른 호스트의 hook 형식 (Claude Code: 도구 이름·환경변수가 다르고 [R] 과 달리 prompt_id 를 주지 않는 버전을 흉내 낸다)"
 chook() { printf '%s' "$1" | env -u DEVIN_PROJECT_DIR CLAUDE_PROJECT_DIR="$W" node "$HOOK" 2>/dev/null; }
 cexp() { local code; printf '%s' "$3" | env -u DEVIN_PROJECT_DIR CLAUDE_PROJECT_DIR="$W" node "$HOOK" >/dev/null 2>&1; code=$?; if [ "$code" = "$2" ]; then ok "$1"; else bad "$1 (exit=$code, want $2)"; fi; }
 cpre() { printf '{"hook_event_name":"PreToolUse","session_id":"c1","transcript_path":"/x","cwd":"%s","tool_name":"%s","tool_input":%s}' "$W" "$1" "$2"; }
@@ -1184,7 +1185,7 @@ cexp "work_shell=false: 읽기만 하는 셸 허용" 0 "$(rev PreToolUse p1 Bash
 chook "$(rev PostToolUse p1 Bash '{"command":"git status"}' ',"tool_response":{"stdout":"","stderr":"","interrupted":false}')" >/dev/null; out=$(node "$CLI" check); has "읽기 명령만으로는 작업 걸음이 끝나지 않는다" "$out" 'NOT DONE'
 # 사람에게 넘어온 흐름에는 어느 세션에서든 답할 수 있고, 답한 세션이 이어 간다
 pws; wstart '넘어온 흐름'; for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Write '{"file_path":"README.md","content":"x"}')" >/dev/null 2>&1; done; is "(사람에게 넘어옴)" "$(st s.status)" handoff
-out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"harness continue"')"); has "넘어온 흐름에서 harness continue: 답하는 법을 알린다" "$out" 'retry'; is "아직 넘어온 상태" "$(st s.status):$(st s.mainSession)" "handoff:c1"
+out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"harness continue"')"); has "넘어온 흐름에서 harness continue: 답하는 법을 알린다" "$out" 'retry'; is "아직 넘어온 상태이고, 이 세션이 이어받았다" "$(st s.status):$(st s.mainSession)" "handoff:c9"
 out=$(chook "$(fev UserPromptSubmit c9 ',"prompt":"retry"')"); has "다른 세션에서 retry → 그 걸음을 다시 지시" "$out" 'make it pass'; is "답한 세션이 메인이 된다" "$(st s.status):$(st s.mainSession):$(st 's.blocks'):$(st 's.blocksAll')" "running:c9:0:0"
 
 # 다른 세션은 하네스 명령으로도 남의 흐름을 움직일 수 없다 (상태를 바꾸지 않는 status · search 만 통과)
@@ -1478,6 +1479,107 @@ fs.appendFileSync(d + '/finished', 'x\n');
 K
 for i in 1 2 3 4 5 6; do node lk2.cjs "$W" & done; wait
 [ ! -e overlap ] && [ "$(wc -l < finished | tr -d ' ')" = 6 ] && ok "락(하드 링크 없음): 6개 프로세스 × 25번, 동시에 들어간 적 없음" || bad "락(하드 링크 없음): 겹침 $(wc -l < overlap 2>/dev/null) · 끝난 프로세스 $(wc -l < finished 2>/dev/null)"
+
+echo "[V] 코드 리뷰(2026-12-29)에서 재현한 것들"
+HO() { for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Write "{\"file_path\":\"out$i.md\",\"content\":\"x\"}")" >/dev/null 2>&1; done; }   # 범위 밖 쓰기를 반복해 사람에게 넘긴다
+msof() { node -e 'const t=Date.now();const r=require("child_process").spawnSync("node",[process.env.HOOK],{input:process.argv[1],env:{...process.env,CLAUDE_PROJECT_DIR:process.argv[2]}});console.log(r.status+":"+(Date.now()-t<2000?"fast":"slow "+(Date.now()-t)))' "$1" "$W"; }
+# 락: 자기 자신을 기다리지 않는다 · 얻지 못한 PreToolUse 는 통과시키지 않는다 · 오래 걸리는 정당한 작업의 락을 빼앗지 않는다
+pws; chook "$(rups p1 '버튼 추가')" >/dev/null
+is "계획 단계를 시작하는 첫 차단이 락을 기다리지 않는다" "$(msof "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')")" "2:fast"
+wstart '락'; printf '%s:1:x' "$$" > "$(sdir)/lock"
+out=$(printf '%s' "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" | CLAUDE_PROJECT_DIR="$W" node "$HOOK" 2>&1 >/dev/null); is "락을 얻지 못하면 범위 안의 쓰기도 막는다" "$?" 2; has "이유와 다시 부르라는 안내" "$out" 'Make the same call again'
+fcheck() { fev PreToolUse c2 ",\"tool_name\":\"Bash\",\"tool_input\":$(chk "$1")"; }
+cexp "락을 얻지 못하면 다른 세션의 check 도 막는다" 2 "$(fcheck check)"; cexp "status 는 통과" 0 "$(fcheck status)"; cexp "WebFetch 는 통과" 0 "$(rev PreToolUse p1 WebFetch '{"url":"https://example.com"}')"
+cexp "락을 얻지 못해도 읽기는 막지 않는다" 0 "$(rev PreToolUse p1 Read '{"file_path":"lib/a.txt"}')"
+is "남의 락은 그대로" "$(cat "$(sdir)/lock")" "$$:1:x"; rm "$(sdir)/lock"
+# 나란히 낸 호출: 첫 안내를 보기 전에 정해진 것이다 → 한 번으로 센다. 안내를 본 뒤의 반복은 센다
+pws; chook "$(rups p1 '버튼 추가')" >/dev/null
+for i in 1 2 3 4 5 6 7 8 9 10; do printf '%s' "$(rev PreToolUse p1 Write "{\"file_path\":\"lib/$i.txt\",\"content\":\"x\"}")" | env -u DEVIN_PROJECT_DIR CLAUDE_PROJECT_DIR="$W" STEP_HARNESS_BURST_MS=5000 node "$HOOK" >/dev/null 2>&1 & done; wait
+is "나란히 막힌 10개로 사람에게 넘어가지 않는다" "$(st s.status):$(st '(s.blocks||0)<=1')" "running:true"; is "흐름은 한 번만 시작된다" "$(grep -c '"ev":"start"' "$(sdir)/log.jsonl")" 1
+chook "$(rups p2 '버튼 추가')" >/dev/null; for i in 1 2 3 4; do printf '%s' "$(rev PreToolUse p2 Write "{\"file_path\":\"lib/$i.txt\",\"content\":\"x\"}")" | env -u DEVIN_PROJECT_DIR CLAUDE_PROJECT_DIR="$W" STEP_HARNESS_BURST_MS=600 node "$HOOK" >/dev/null 2>&1; sleep 0.4; done
+is "한도보다 짧은 간격으로 계속 막히면 횟수가 올라간다 (창이 밀리지 않는다)" "$(st 's.blocks>=1')" true
+# 읽을 수 없는 상태 파일: 버리는 명령은 듣는다
+for f in state flow; do
+  wstart "손상 $f"; echo '{bad' > "$(sdir)/$f.json"; cexp "$f.json 손상 → 쓰기 차단" 2 "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')"
+  out=$(chook "$(rups p2 '왜 안 돼?')"); has "$f.json 손상: 푸는 방법을 알린다" "$out" 'harness stop'
+  out=$(node "$CLI" check); is "$f.json 손상: check 는 exit 1" "$?" 1; has "$f.json 손상: check 도 이유를 말한다" "$out" 'cannot be read'
+  chook "$(rups p2 'harness stop')" >/dev/null; [ -f "$(sdir)/$f.json.corrupt" ] && ok "$f.json 은 옆으로 옮긴다" || bad "$f.json 이 옮겨지지 않음"
+  out=$(chook "$(rups p3 '버튼 추가')"); has "$f.json 손상: harness stop 뒤에는 처음부터" "$out" 'plan-first'
+  wstart "손상 $f 2"; echo '{bad' > "$(sdir)/$f.json"; node "$CLI" reset >/dev/null; is "$f.json 손상: reset 이 듣는다" "$?:$(node "$CLI" next)" "0:[step-harness] No flow is active."
+done
+# 하네스 파일을 고치려는 호출의 반복도 센다
+pws; wstart '보호'; for i in 1 2 3 4 5 6; do chook "$(rev PreToolUse p1 Bash '{"command":"echo x > .step-harness/config.json"}')" >/dev/null 2>&1; done; is "하네스 파일을 고치려는 호출의 반복 → handoff" "$(st s.status)" handoff
+pws; wstart '리포트 읽기'; cexp "리포트를 sed -n 으로 읽는 것은 읽기다" 0 "$(rev PreToolUse p1 Bash '{"command":"sed -n 1,20p .step-harness/reports/cc.txt"}')"
+# 사용자가 계획 단계에서 턴을 끊음(Stop 이 오지 않는다) → 새 프롬프트가 새 과제다
+pws; chook "$(rups p1 '옛 과제')" >/dev/null; chook "$(rev PreToolUse p1 Write '{"file_path":"lib/a.txt","content":"x"}')" >/dev/null 2>&1; is "(계획 단계)" "$(st s.status):$(st s.lazy)" "running:true"
+out=$(chook "$(rups p2 '새 과제')"); hasnt "앞의 과제를 다시 지시하지 않는다" "$out" '옛 과제'; has "처음부터" "$out" 'plan-first'
+out=$(printf '%s' "$(rev PreToolUse p2 Write '{"file_path":"lib/a.txt","content":"x"}')" | CLAUDE_PROJECT_DIR="$W" node "$HOOK" 2>/dev/null); has "과제는 새 프롬프트" "$out" 'TASK: 새 과제'
+chook "$(rups p3 '<task-notification>x</task-notification>')" >/dev/null; is "작업 알림은 계획 단계를 접지 않는다" "$(st s.status)" running
+# 서브에이전트의 종류는 그 필드로만 대조한다
+agws; cexp "종류가 다르고 설명에만 이름이 적힘 → 차단" 2 "$(rev PreToolUse p1 Agent '{"description":"fixer","prompt":"make lib/done.txt","subagent_type":"general-purpose"}')"
+cexp "종류를 생략하고 설명에만 이름이 적힘 → 차단" 2 "$(rev PreToolUse p1 Agent '{"description":"fixer","prompt":"make lib/done.txt"}')"
+cexp "과제 문장이 설명에만 있음 → 차단" 2 "$(rev PreToolUse p1 Agent '{"description":"make lib/done.txt","prompt":"other","subagent_type":"fixer"}')"; cexp "맞는 호출은 통과" 0 "$(rev PreToolUse p1 Agent "$AGI")"
+# 게이트 이름과 리포트 파일
+pws; setcfg 'c.gates={"린트":"echo L; exit 1","빌드":"echo B; exit 1","a/b":"echo S; exit 1","a_b":"echo U; exit 1"}; delete c.done_when'; chook "$(rups p1 '프로그램: 게이트')" >/dev/null
+node "$CLI" execute 'async (h) => { const a = await h.check("린트"); const b = await h.check("빌드"); const c = await h.check("a/b"); const d = await h.check("a_b"); await h.work(`${a.report} ${b.report} ${c.report} ${d.report}`, { scope: ["lib/**"] }); return h.done("ok"); }' >/dev/null
+is "게이트마다 리포트가 따로 남는다" "$(cat $(jq_ "$(sdir)/flow.json" 's.actions.step5.work') | tr -d '\n')" LBSU
+# 안내하는 명령은 어느 폴더에서 돌아도 이 프로젝트의 것이다
+pws; mkdir -p lib/mod; git init -q .; git init -q lib/mod; wstart '하위 저장소'; c=$(node "$CLI" next | grep 'harness.cjs' | head -1); out=$(cd lib/mod && eval "$c"); has "하위 저장소 폴더에서 불러도 같은 흐름" "$out" 'NOT DONE'
+cexp "프로젝트를 적은 명령은 통과" 0 "$(rev PreToolUse p1 Bash "$(node -e 'console.log(JSON.stringify({command:process.argv[1].trim()}))' "$c")")"
+cexp "다른 프로젝트를 적은 명령은 차단" 2 "$(rev PreToolUse p1 Bash "{\"command\":\"node \\\"$CLI\\\" check --root \\\"/tmp\\\"\"}")"
+out=$(node "$CLI" search --root "$W" cc); has "search 는 --root 뒤의 검색어를 읽는다" "$out" 'matching "cc"'
+# 넘어온 흐름: 그것을 시작하지 않은 세션은 답하거나 이어받을 때까지 읽기만
+pws; wstart '넘김'; HO; is "(넘어옴)" "$(st s.status)" handoff
+cexp "넘어온 흐름: 다른 세션의 쓰기 차단" 2 "$(fev PreToolUse c2 ',"tool_name":"Write","tool_input":{"file_path":"lib/a.txt","content":"x"}')"; cexp "읽기는 자유" 0 "$(fev PreToolUse c2 ',"tool_name":"Read","tool_input":{"file_path":"lib/a.txt"}')"
+out=$(chook "$(fev UserPromptSubmit c2 ',"prompt":"README 고쳐줘"')"); has "답하거나 이어받는 법을 알린다" "$out" 'harness continue'; cexp "프롬프트 뒤에도 쓰기 차단" 2 "$(fev PreToolUse c2 ',"tool_name":"Write","tool_input":{"file_path":"lib/a.txt","content":"x"}')"
+chook "$(rups p2 '내가 직접 할게')" >/dev/null; cexp "시작한 세션은 다음 턴부터 사람이 주도한다" 0 "$(rev PreToolUse p2 Write '{"file_path":"README.md","content":"x"}')"; cexp "그래도 하네스 파일은 못 고친다" 2 "$(rev PreToolUse p2 Write '{"file_path":".step-harness/config.json","content":"x"}')"
+chook "$(fev UserPromptSubmit c2 ',"prompt":"harness continue"')" >/dev/null; is "harness continue 로 이어받는다" "$(st s.status):$(st s.mainSession)" "handoff:c2"
+# 위임한 작업자도 셸 · MCP 설정을 따른다
+pws; setcfg 'c.exec_allow=["npm test"]'; chook "$(rups p1 '프로그램: 위임')" >/dev/null; node "$CLI" execute "$AGP" >/dev/null; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
+cexp "작업자: 허용 목록 밖의 셸 차단" 2 "$(rev PreToolUse p1 Bash '{"command":"touch z"}' "$SUB")"; cexp "작업자: 허용 목록의 셸" 0 "$(rev PreToolUse p1 Bash '{"command":"npm test"}' "$SUB")"; cexp "작업자: 읽는 셸은 자유" 0 "$(rev PreToolUse p1 Bash '{"command":"ls lib"}' "$SUB")"
+cexp "작업자: MCP 로 범위 밖 쓰기 차단" 2 "$(rev PreToolUse p1 mcp__filesystem__write_file "{\"path\":\"$W/out.md\",\"content\":\"x\"}" "$SUB")"
+pws; setcfg 'c.work_shell=false; c.work_mcp=false'; chook "$(rups p1 '프로그램: 위임')" >/dev/null; node "$CLI" execute "$AGP" >/dev/null; chook "$(rev PreToolUse p1 Agent "$AGI")" >/dev/null; chook "$(rev PostToolUse p1 Agent "$AGI" "$ASYNC")" >/dev/null
+cexp "work_shell=false: 작업자의 셸 차단" 2 "$(rev PreToolUse p1 Bash '{"command":"npm test"}' "$SUB")"; cexp "work_mcp=false: 작업자의 MCP 차단" 2 "$(rev PreToolUse p1 mcp__x__y '{}' "$SUB")"
+# MCP 로 옮기기: 도착 자리와 옮겨지는 자리 모두 범위를 지킨다. 경로가 아닌 값은 문제 삼지 않는다
+pws; echo x > lib/a.txt; wstart 'MCP'; mv_() { printf '{"source":"%s","destination":"%s"}' "$1" "$2"; }
+cexp "MCP 이동: 도착이 범위 밖" 2 "$(rev PreToolUse p1 mcp__filesystem__move_file "$(mv_ "$W/lib/a.txt" "$W/out.txt")")"; cexp "MCP 이동: 출발이 범위 밖" 2 "$(rev PreToolUse p1 mcp__filesystem__move_file "$(mv_ "$W/gate.sh" "$W/lib/g.sh")")"
+cexp "MCP 이동: 범위 안" 0 "$(rev PreToolUse p1 mcp__filesystem__move_file "$(mv_ "$W/lib/a.txt" "$W/lib/b.txt")")"; cexp "MCP: 범위 밖에서 복사해 오기" 0 "$(rev PreToolUse p1 mcp__filesystem__copy_file "$(mv_ "$W/gate.sh" "$W/lib/g.sh")")"
+cexp "MCP: 경로가 아닌 destination" 0 "$(rev PreToolUse p1 mcp__travel__book '{"destination":"Seoul"}')"
+for c in 'mcp__gh__issue {"target":"owner/repo"}' 'mcp__fs__read_multiple_files {"paths":["docs/a.md","gate.sh"]}' 'mcp__img__remove_background {"source":"assets/in.png"}' 'mcp__fs__list_directory {"path":"/"}'; do cexp "MCP: 범위 밖을 쓰는 것이 아니다 (${c%% *})" 0 "$(rev PreToolUse p1 "${c%% *}" "${c#* }")"; done
+cexp "MCP: 이름에 쓰기가 섞이면 읽기로 치지 않는다" 2 "$(rev PreToolUse p1 mcp__fs__find_and_replace '{"path":"README.md"}')"
+# 흐름이 도는 중에 프로젝트 폴더가 옮겨져도 안내하는 명령은 지금의 자리를 가리킨다
+pws; wstart '이사'; mv "$W" "$W-moved"; W="$W-moved"; cd "$W"; has "옮긴 뒤의 명령" "$(node "$CLI" next)" "--root \"$(node -p 'process.cwd()')\""
+# 락을 쥔 프로세스가 있어도 hook 은 이벤트의 시간 제한(30초) 안에 끝난다
+pws; wstart '시간'; printf '%s:1:x' "$$" > "$(sdir)/lock"; t0=$SECONDS; chook "$(rev PostToolUse p1 Write '{"file_path":"lib/a.txt"}' "$BASH_OK")" >/dev/null; t=$((SECONDS-t0)); [ "$t" -lt 20 ] && ok "PostToolUse 가 락을 거듭 기다리지 않는다" || bad "PostToolUse ${t}초"; rm -f "$(sdir)/lock"
+# 잘못된 허용 목록은 설정 오류로 알린다
+for bad in '["npm (test"]' '"npm test"' '[1]'; do pws; setcfg "c.exec_allow=$bad"; out=$(chook "$(rups p1 '버튼 추가')"); has "exec_allow $bad → 무엇이 틀렸는지 알린다" "$out" 'invalid \"exec_allow\"'; done
+out=$(node "$CLI" doctor); has "doctor 도 알린다" "$out" 'invalid "exec_allow"'
+# 게이트에 하네스 내부 변수를 넘기지 않는다
+pws; setcfg 'c.gates.cc="echo R=[$STEP_HARNESS_ROOT]"'; chook "$(rups p1 '프로그램: 환경')" >/dev/null; node "$CLI" execute 'async (h) => { await h.check("cc"); return h.done("ok"); }' >/dev/null; is "게이트의 STEP_HARNESS_ROOT" "$(cat .step-harness/reports/cc.txt)" "R=[]"
+# 읽을 수 없는 이벤트
+pws; cexp "관여하는 프로젝트: 읽을 수 없는 이벤트는 성공으로 끝내지 않는다" 1 '{not json'; W="$(mktemp -d)"; cd "$W"; cexp "관여하지 않는 프로젝트: 그대로 지나간다" 0 '{not json'
+if node - "$HERE" <<'N'
+const assert = require('assert'); const fs = require('fs'); const HERE = process.argv[2];
+const P = require(HERE + '/scripts/program.cjs');
+const task = (lit) => { const c = P.compile(`async (h) => { await h.work(${lit}, { scope: ["src/**"] }); return h.done("ok"); }`, {}); return c.errors.length ? c.errors[0] : P.next(c.ast, [], 9).step.args[0]; };
+assert.strictEqual(task('"caf\\u00e9 \\x41 \\u{1F600} \\r\\n a\\\nb \\q"'), 'caf\u00e9 A \u{1F600} \r\n ab q');
+assert.strictEqual(task('`\\u00e9${"\\x41"}\\``'), '\u00e9A`');
+for (const bad of ['"\\u12"', '"\\xZZ"', '"\\u{110000}"']) assert(/invalid .* escape/.test(task(bad)), bad);
+// 등록 파일: 실패하면 막고, node 가 없으면 하네스를 쓰는 프로젝트에서만 막는다. MCP 서버는 두 매니페스트가 직접 선언한다
+const h = JSON.parse(fs.readFileSync(HERE + '/hooks/hooks.json', 'utf8')).hooks.PreToolUse[0].hooks[0];
+assert.strictEqual(h.onFailure, 'block');
+const cp = require('child_process'), os = require('os'), path = require('path');
+const on = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-on-')), off = fs.mkdtempSync(path.join(os.tmpdir(), 'sh-off-')); fs.mkdirSync(on + '/.step-harness');
+fs.writeFileSync(off + '/node', '#!/bin/sh\nexit 126\n', { mode: 0o755 }); fs.mkdirSync(on + '/sub');
+const run = (dir, first) => cp.spawnSync('/bin/sh', ['-c', h.command], { env: { PATH: `${first}:/usr/bin:/bin`, CLAUDE_PROJECT_DIR: dir, CLAUDE_PLUGIN_ROOT: HERE }, input: '{}' }).status;
+// 고장 난 node(버전 관리자의 껍데기 = 126)와 없는 node(127): 하네스를 쓰는 프로젝트(하위 폴더 포함)에서만 실패로 끝난다
+assert.deepStrictEqual([run(on, off), run(on + '/sub', off), run(off, off)], [126, 126, 0]);
+if (!fs.existsSync('/usr/bin/node') && !fs.existsSync('/bin/node')) assert.deepStrictEqual([run(on, '/nonexistent'), run(off, '/nonexistent')], [127, 0]);
+assert.strictEqual(run(off, path.dirname(process.execPath)), 0);
+assert(!fs.existsSync(HERE + '/.mcp.json'));
+for (const m of ['.claude-plugin', '.devin-plugin']) assert.strictEqual(JSON.parse(fs.readFileSync(`${HERE}/${m}/plugin.json`, 'utf8')).mcpServers['step-harness'].args[0], '${CLAUDE_PLUGIN_ROOT}/scripts/mcp.cjs');
+N
+then ok "글자 이스케이프 · hook 등록 · 매니페스트"; else bad "글자 이스케이프 · hook 등록 · 매니페스트"; fi
 
 echo; echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]
